@@ -2434,12 +2434,59 @@ kbd.compact {
 
 .connections-toolbar {
   display: flex;
-  margin: 26px 0 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 8px 0;
+  margin-top: 14px;
+}
+
+.connections-toolbar label {
+  display: flex;
+  align-items: center;
+  position: relative;
+  flex: 1 1 260px;
+}
+
+.connections-toolbar .icon {
+  position: absolute;
+  left: 9px;
+  color: var(--text-2);
+  pointer-events: none;
 }
 
 .connections-toolbar .input {
-  flex: 1;
+  width: 100%;
+  min-width: 0;
+  padding-left: 32px;
+  background-color: var(--surface-solid);
 }
+
+.connections-toolbar [data-match-count]:not(:empty) {
+  padding: 5px 8px;
+  background: var(--surface-solid);
+  border-radius: var(--radius);
+}
+
+[data-connections] { scroll-margin-top: 60px; }
+[data-connections] .section-title { margin-top: 10px; flex-wrap: wrap; }
+[data-connection-status]:not(:empty) { padding: 6px 0; color: var(--accent-text); }
+.connections-pager:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 0 2px;
+  border-top: 1px solid var(--divider);
+  gap: 16px;
+}
+
+.connection-target .badge[hidden] { display: none; }
+.connection:hover, .connection:focus-within { background: var(--subtle-hover); }
+.connection:focus-within { scroll-margin-top: 60px; }
+
 
 .connections {
   padding: 8px 16px;
@@ -2601,7 +2648,47 @@ kbd.compact {
   margin: 0 -8px 16px;
 }
 
+.node-results,
+.node-pager {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.node-results {
+  position: sticky;
+  top: 48px;
+  z-index: 1;
+  background: var(--surface-solid);
+  flex-wrap: wrap;
+  min-height: 30px;
+  padding: 3px 8px;
+  border-radius: var(--radius);
+}
+
+.node-results .button {
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.node-pager {
+  margin-left: auto;
+}
+
+.current-node {
+  max-width: 44%;
+  color: var(--accent-text);
+}
+
+.current-node span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .node {
+  scroll-margin-top: 90px;
+  scroll-margin-bottom: 6px;
   display: grid;
   grid-template-columns: 16px minmax(0, 1fr) auto 64px;
   align-items: center;

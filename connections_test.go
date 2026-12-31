@@ -109,6 +109,22 @@ func TestConnectionMonitor(t *testing.T) {
 	if view := monitor.view(); len(view.Recent) != connectionHistoryLimit || view.Recent[0].Id != fmt.Sprintf("m%03d", connectionHistoryLimit+49) {
 		t.Errorf("最近的连接应只留最新的 %d 条：%d %s", connectionHistoryLimit, len(view.Recent), view.Recent[0].Id)
 	}
+	before := recordIds(monitor.view().Recent)
+	monitor.ingest(CoreConnections{Connections: many}, true)
+	if !reflect.DeepEqual(before, recordIds(monitor.view().Recent)) {
+		t.Error("持续活跃的旧连接不应在刷新时挤掉更新的历史记录")
+	}
+	monitor.clearRecent()
+	monitor.ingest(CoreConnections{Connections: many}, true)
+	if len(monitor.view().Recent) != 0 {
+		t.Error("清空后没有新连接时，刷新不应重新写入旧记录")
+	}
+	fresh := testConnection("new", "new.example", "2026-09-28T12:00:00Z", 0, 0)
+	monitor.ingest(CoreConnections{Connections: append(many, fresh)}, true)
+	if got := recordIds(monitor.view().Recent); !reflect.DeepEqual(got, []string{"new"}) {
+		t.Errorf("清空后只记录新连接，实际有 %d 条", len(got))
+	}
+	monitor.ingest(CoreConnections{Connections: many}, true)
 
 	monitor.forget("m000")
 	if view := monitor.view(); len(view.Active) != connectionHistoryLimit+49 {
@@ -348,5 +364,13 @@ func TestSettingsConnectionsWithCore(t *testing.T) {
 	fixture.backend.pollConnections()
 	if view := fixture.backend.Connections(); view.Running || len(view.Active) != 0 || view.Exit.Proxy.Info != nil || len(view.Recent) == 0 {
 		t.Errorf("内核停了之后：%+v", view)
+	}
+}
+
+func TestConnectionViewIncludesTotalBeforeLimit(t *testing.T) {
+	monitor := &connectionMonitor{running: true, active: make([]ConnectionRecord, connectionListLimit+23)}
+	view := monitor.view()
+	if view.ActiveTotal != connectionListLimit+23 || len(view.Active) != connectionListLimit {
+		t.Fatalf("正在进行的连接应同时返回总数和有限的列表：%d / %d", view.ActiveTotal, len(view.Active))
 	}
 }

@@ -911,6 +911,8 @@ function delayBadge(node) {
   return html`<span class="badge ${level} numeric">${millis} ms</span>`;
 }
 
+const nodesPerPage = 50;
+
 // sortedNodes 按搜索词过滤；按延迟排序时能用的节点在前，测不通和没测过的在后。
 function sortedNodes(view) {
   const query = view.query.trim().toLowerCase();
@@ -919,25 +921,87 @@ function sortedNodes(view) {
     return nodes;
   }
   const rank = (node) => (node.tested && node.alive ? node.delay : Number.MAX_SAFE_INTEGER);
-  return [...nodes].sort((first, second) => rank(first) - rank(second));
+  return nodes.sort((first, second) => rank(first) - rank(second));
 }
 
 // openNodesDialog 打开订阅的节点列表；options.test 为 true 时打开后立即全部测速。
 function openNodesDialog(profileId, options = {}) {
-  const view = { loading: true, busy: "", list: null, error: "", query: "", sortByDelay: false };
+  const view = { loading: true, busy: "", list: null, error: "", query: "", sortByDelay: false, page: 0, pages: 1 };
   const dialog = openDialog({
     className: "wide",
     render: () => renderNodes(profileById(profileId), view),
     onMount: (dialogInstance) => {
       const element = dialogInstance.element;
-      // 搜索时只重绘列表，不重建输入框，避免打断中文输入法。
+      const search = () => element.querySelector('[data-focus="node-search"]');
+      function showPage(page, focus) {
+        view.page = page;
+        const container = element.querySelector("[data-node-list]");
+        if (!container) return;
+        setHtml(container, renderNodeList(view));
+        const body = element.querySelector(".dialog-body");
+        body.scrollTop = 0;
+        if (focus === "search") {
+          search().focus({ preventScroll: true });
+        } else if (focus) {
+          const buttons = container.querySelectorAll(".node:enabled");
+          const target = focus === "current" ? container.querySelector('.node[aria-pressed="true"]:enabled')
+            : buttons[focus === "last" ? buttons.length - 1 : 0];
+          (target || search()).focus();
+        }
+      }
+
+      // 输入法组词期间不拦截回车、方向键或 Esc。仅替换结果区域，保留输入框和光标。
       element.addEventListener("input", (event) => {
-        if (event.target.dataset.focus === "node-search") {
+        if (event.target === search()) {
           view.query = event.target.value;
-          const container = element.querySelector("[data-node-list]");
-          if (container) {
-            setHtml(container, renderNodeList(profileById(profileId), view));
+          showPage(0);
+        }
+      });
+      element.addEventListener("keydown", (event) => {
+        const input = search();
+        if (event.isComposing || event.keyCode === 229) {
+          event.stopPropagation();
+          return;
+        }
+        if (!input || event.altKey || event.metaKey || event.shiftKey) return;
+        const key = event.key;
+        if (event.ctrlKey) {
+          if (key.toLowerCase() === "f") {
+            event.preventDefault();
+            input.select();
           }
+          return;
+        }
+        if (key === "Escape" && input.value) {
+          event.preventDefault();
+          event.stopPropagation();
+          view.query = input.value = "";
+          showPage(0, "search");
+          return;
+        }
+        const inSearch = event.target === input;
+        if (!inSearch && !event.target.matches(".node")) return;
+        const buttons = [...element.querySelectorAll(".node:enabled")];
+        if (!buttons.length) return;
+        if (inSearch && key === "Enter" && view.query.trim() && buttons.length === 1 && view.pages === 1) {
+          event.preventDefault();
+          buttons[0].click();
+          return;
+        }
+        if (key === "PageDown" || key === "PageUp") {
+          event.preventDefault();
+          const next = view.page + (key === "PageDown" ? 1 : -1);
+          if (next >= 0 && next < view.pages) showPage(next, "first");
+          else buttons[key === "PageDown" ? buttons.length - 1 : 0].focus();
+        } else if (key === "ArrowDown" || key === "ArrowUp") {
+          event.preventDefault();
+          const index = buttons.indexOf(event.target);
+          const next = index + (key === "ArrowDown" ? 1 : -1);
+          if (inSearch) buttons[key === "ArrowDown" ? 0 : buttons.length - 1].focus();
+          else if (buttons[next]) buttons[next].focus();
+          else if (next < 0 && !view.page) input.focus();
+          else if (next < 0) showPage(view.page - 1, "last");
+          else if (view.page + 1 < view.pages) showPage(view.page + 1, "first");
         }
       });
       element.addEventListener("click", (event) => {
@@ -949,10 +1013,19 @@ function openNodesDialog(profileId, options = {}) {
           case "node-select":
             run("select", () => api("POST", `/api/subscriptions/${profileId}/select`, { node: button.dataset.node }));
             break;
+          case "nodes-page":
+            showPage(Number(button.dataset.page), "first");
+            break;
+          case "nodes-current":
+            view.query = search().value = "";
+            const index = sortedNodes(view).findIndex((node) => node.name === view.list.selected);
+            showPage(Math.floor(Math.max(0, index) / nodesPerPage), "current");
+            break;
           case "nodes-test":
             run("test", () => api("POST", `/api/subscriptions/${profileId}/test`));
             break;
           case "nodes-sort":
+            view.page = 0;
             view.sortByDelay = !view.sortByDelay;
             dialog.render();
             break;
@@ -987,6 +1060,8 @@ function openNodesDialog(profileId, options = {}) {
 
   // run 执行一个返回节点列表的操作，期间禁用按钮。
   async function run(busy, request) {
+    const focused = document.activeElement;
+    const selected = focused && focused.matches(".node") ? focused.dataset.node : null;
     view.busy = busy;
     dialog.render();
     try {
@@ -998,6 +1073,10 @@ function openNodesDialog(profileId, options = {}) {
     view.busy = "";
     if (!dialog.closed) {
       dialog.render();
+      if (selected !== null && topDialog() === dialog && document.activeElement === document.body) {
+        const target = [...dialog.element.querySelectorAll(".node")].find((node) => node.dataset.node === selected);
+        if (target) target.focus({ preventScroll: true });
+      }
     }
     refreshState().catch(() => {});
   }
@@ -1051,6 +1130,9 @@ function openNodesDialog(profileId, options = {}) {
   }
 
   load().then(() => {
+    if (!dialog.closed && topDialog() === dialog && view.list) {
+      dialog.element.querySelector('[data-focus="node-search"]')?.focus({ preventScroll: true });
+    }
     if (options.test && !dialog.closed && view.list) {
       run("test", () => api("POST", `/api/subscriptions/${profileId}/test`));
     }
@@ -1058,12 +1140,28 @@ function openNodesDialog(profileId, options = {}) {
   return dialog;
 }
 
-function renderNodeList(profile, view) {
+function renderNodeList(view) {
   const list = view.list;
   const nodes = sortedNodes(view);
   const auto = !list.selected;
   const disabled = view.busy ? raw("disabled") : "";
-  const rows = nodes.map((node) => html`
+  const filtered = view.query.trim().length > 0;
+  view.pages = Math.max(1, Math.ceil(nodes.length / nodesPerPage));
+  view.page = Math.max(0, Math.min(view.page, view.pages - 1));
+  const start = view.page * nodesPerPage;
+  const visible = nodes.slice(start, start + nodesPerPage);
+  const showCurrent = auto ? filtered || view.page > 0 : !visible.some((node) => node.name === list.selected);
+  const pager = html`
+    <div class="node-results">
+      <span class="caption muted numeric" role="status">${view.pages > 1 ? `${start + 1}–${start + visible.length} / ${nodes.length}` : filtered ? `匹配 ${nodes.length} / ${list.nodes.length}` : "↓ 选择 · Enter 确认"}</span>
+      ${showCurrent ? html`<button class="button subtle current-node" data-action="nodes-current" title="清空搜索并定位当前选择">${icon("check")}<span>${list.selected || "自动选择"}</span></button>` : ""}
+      ${view.pages > 1 ? html`
+        <div class="node-pager">
+          <button class="button subtle" data-action="nodes-page" data-page="${view.page - 1}" ${view.page === 0 ? raw("disabled") : ""} title="PageUp">上一页</button>
+          <button class="button subtle" data-action="nodes-page" data-page="${view.page + 1}" ${view.page + 1 >= view.pages ? raw("disabled") : ""} title="PageDown">下一页</button>
+        </div>` : ""}
+    </div>`;
+  const rows = visible.map((node) => html`
     <button class="node" data-action="node-select" data-node="${node.name}" aria-pressed="${list.selected === node.name}" ${disabled}>
       <span class="node-check">${list.selected === node.name ? icon("check") : ""}</span>
       <span class="node-name" title="${node.name}">${node.name}</span>
@@ -1071,7 +1169,8 @@ function renderNodeList(profile, view) {
       ${delayBadge(node)}
     </button>`);
   return html`
-    ${view.query ? "" : html`
+    ${pager}
+    ${filtered || view.page ? "" : html`
       <button class="node" data-action="node-select" data-node="" aria-pressed="${auto}" ${disabled}>
         <span class="node-check">${auto ? icon("check") : ""}</span>
         <span class="node-name"><strong>自动选择</strong><small>${auto && list.current ? `延迟最低，当前：${list.current}` : "每隔一段时间测一次延迟，用延迟最低的节点"}</small></span>
@@ -1086,20 +1185,20 @@ function renderNodes(profile, view) {
   }
   const info = app.state.subscriptions[profile.id] || {};
   const active = app.state.status.state === "on" && app.state.status.profile === profile.name;
-  const busy = view.busy ? raw("disabled") : "";
+  const busy = view.busy || view.loading ? raw("disabled") : "";
   let content;
-  if (view.loading && !view.list) {
+  if (view.loading) {
     content = html`<div class="card" style="padding:28px;display:flex;align-items:center;gap:14px"><span class="spinner"></span><strong>正在读取节点…</strong></div>`;
   } else if (view.error) {
     content = html`${coreNotice()}<div class="infobar warning">${icon("warning")}<div class="infobar-body"><div class="infobar-title">读不到节点</div>${info.updated ? view.error : info.error ? `订阅没有下载成功：${info.error}` : "订阅还在下载，请稍后再试"}</div></div>`;
   } else {
     content = html`
       <div class="nodes-toolbar">
-        <input class="input" type="search" data-focus="node-search" value="${view.query}" placeholder="搜索节点，例如 香港" aria-label="搜索节点" spellcheck="false" autocomplete="off">
-        <button class="button" data-action="nodes-sort" aria-pressed="${view.sortByDelay}" title="按延迟排序">${icon("swap")}${view.sortByDelay ? "按延迟" : "按顺序"}</button>
+        <input class="input" type="search" data-focus="node-search" value="${view.query}" placeholder="搜索节点 · Ctrl+F" title="输入名称筛选，按 ↓ 选择，Enter 确认，Esc 清空搜索" aria-label="搜索节点" spellcheck="false" autocomplete="off">
+        <button class="button" data-action="nodes-sort" data-focus="nodes-sort" aria-pressed="${view.sortByDelay}" title="按延迟排序">${icon("swap")}${view.sortByDelay ? "按延迟" : "按顺序"}</button>
         <button class="button" data-action="nodes-test" ${busy}>${view.busy === "test" ? html`<span class="spinner"></span>` : icon("gauge")}全部测速</button>
       </div>
-      <div class="node-list" data-node-list>${renderNodeList(profile, view)}</div>`;
+      <div class="node-list" data-node-list>${renderNodeList(view)}</div>`;
   }
   const usage = usageText(info);
   return html`
