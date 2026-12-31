@@ -38,3 +38,18 @@ func TestSetupCrashOutput(t *testing.T) {
 		t.Error("没有新的崩溃时应返回 false")
 	}
 }
+
+func TestReadLogTail(t *testing.T) {
+	path := pathsIn(t.TempDir(), false).Log
+	for _, prefix := range []string{"", strings.Repeat("旧", maxLogBytes/2)} {
+		if err := os.WriteFile(path, []byte(prefix+"第一行\n第二行\n第三行\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if tail := readLogTail(path, 2); tail != "第二行\n第三行" {
+			t.Fatalf("日志末尾不对：%q", tail)
+		}
+		if tail := readLogTail(path, 0); tail != "" {
+			t.Fatal("不需要日志")
+		}
+	}
+}

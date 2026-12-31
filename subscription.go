@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -74,6 +75,10 @@ func (err httpStatusError) Error() string {
 // fetchSubscription 下载订阅，proxies 是依次尝试的网络路径：空字符串表示直连，其余是代理地址。
 // 连不上时换下一条路径；服务器返回了错误状态或内容不对时不再重试。本机的文件（file://）直接读取。
 func fetchSubscription(address string, proxies []string) (subscriptionDownload, error) {
+	return fetchSubscriptionContext(context.Background(), address, proxies)
+}
+
+func fetchSubscriptionContext(ctx context.Context, address string, proxies []string) (subscriptionDownload, error) {
 	address = normalizeSubscriptionAddress(address)
 	if err := validateSubscriptionUrl(address); err != nil {
 		return subscriptionDownload{}, err
@@ -83,7 +88,10 @@ func fetchSubscription(address string, proxies []string) (subscriptionDownload, 
 	}
 	var firstErr error
 	for _, proxyUrl := range proxies {
-		result, err := fetchSubscriptionVia(address, proxyUrl)
+		if err := ctx.Err(); err != nil {
+			return subscriptionDownload{}, err
+		}
+		result, err := fetchSubscriptionVia(ctx, address, proxyUrl)
 		if err == nil {
 			return result, nil
 		}
@@ -103,9 +111,9 @@ func fetchSubscription(address string, proxies []string) (subscriptionDownload, 
 
 var errBadSubscription = errors.New("订阅内容不对")
 
-func fetchSubscriptionVia(address, proxyUrl string) (subscriptionDownload, error) {
+func fetchSubscriptionVia(ctx context.Context, address, proxyUrl string) (subscriptionDownload, error) {
 	client := updateClient(proxyUrl, subscriptionTimeout)
-	request, err := http.NewRequest(http.MethodGet, address, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return subscriptionDownload{}, errors.New("订阅地址格式不对")
 	}

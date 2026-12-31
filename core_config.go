@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -75,6 +76,7 @@ type CoreSettings struct {
 	Share *CoreShare
 	// Tun 表示开启 TUN 模式：虚拟网卡接管整台电脑的流量，内核要以管理员权限运行（见 core_tun_windows.go）。
 	Tun bool
+	Dns DnsConfig
 }
 
 // coreMixedPort 是内核在本机提供代理的端口：只为局域网共享运行时为 0（不监听）。
@@ -200,22 +202,26 @@ type coreTun struct {
 	DnsHijack           []string `json:"dns-hijack"`
 }
 
-// coreDns 是 TUN 模式下内核的 DNS：fake-ip 让分流规则拿到域名，走节点的域名由节点解析，直连的用国内的 DoH 解析。
+// coreDns 是内核的 DNS。TUN 模式下 fake-ip 让分流规则拿到域名，走节点的域名由节点解析。
 // 局域网、系统联网检测、游戏机和时间同步的域名返回真实的 IP。
 type coreDns struct {
-	Enable            bool     `json:"enable"`
-	Ipv6              bool     `json:"ipv6"`
-	EnhancedMode      string   `json:"enhanced-mode"`
-	FakeIpRange       string   `json:"fake-ip-range"`
-	FakeIpFilter      []string `json:"fake-ip-filter"`
-	DefaultNameserver []string `json:"default-nameserver"`
-	Nameserver        []string `json:"nameserver"`
+	Enable            bool                `json:"enable"`
+	Ipv6              bool                `json:"ipv6"`
+	EnhancedMode      string              `json:"enhanced-mode,omitempty"`
+	FakeIpRange       string              `json:"fake-ip-range,omitempty"`
+	FakeIpFilter      []string            `json:"fake-ip-filter,omitempty"`
+	DefaultNameserver []string            `json:"default-nameserver"`
+	Nameserver        []string            `json:"nameserver"`
+	NameserverPolicy  map[string][]string `json:"nameserver-policy,omitempty"`
+	Fallback          []string            `json:"fallback,omitempty"`
+	FallbackFilter    map[string]any      `json:"fallback-filter,omitempty"`
 }
 
 // coreTunDevice 是虚拟网卡的名字。测试时换成建不出来的名字（太长），内核只记一条日志，不会真的改路由。
 var coreTunDevice = "Proxi"
 
 func coreTunConfig() (*coreTun, *coreDns) {
+	defaults := defaultDnsConfig()
 	return &coreTun{
 		Enable: true, Device: coreTunDevice, Stack: "gvisor", AutoRoute: true, AutoDetectInterface: true,
 		DnsHijack: []string{"any:53", "tcp://any:53"},
@@ -226,8 +232,32 @@ func coreTunConfig() (*coreTun, *coreDns) {
 			"+.msftconnecttest.com", "+.msftncsi.com", "time.windows.com", "+.pool.ntp.org", "time.*.com",
 			"+.srv.nintendo.net", "+.stun.playstation.net", "xbox.*.microsoft.com", "+.xboxlive.com", "stun.*.*",
 		},
-		DefaultNameserver: []string{"223.5.5.5", "119.29.29.29"},
-		Nameserver:        []string{"https://doh.pub/dns-query", "https://dns.alidns.com/dns-query"},
+		DefaultNameserver: defaults.Bootstrap,
+		Nameserver:        defaults.Nameservers,
+	}
+}
+
+// 用自定义的服务器和域名映射，保留 TUN 的 fake-ip 设置。地理数据下载好前不按 IP 归属地过滤。
+func (dns *coreDns) apply(settings DnsConfig, geoReady bool) {
+	dns.DefaultNameserver = settings.Bootstrap
+	dns.Nameserver = settings.Nameservers
+	dns.NameserverPolicy = make(map[string][]string, len(settings.Policies))
+	for _, policy := range settings.Policies {
+		dns.NameserverPolicy[policy.Domain] = policy.Servers
+	}
+	for _, server := range settings.Fallback {
+		if settings.FallbackViaProxy {
+			if ip, err := netip.ParseAddr(server); err == nil && ip.Is6() {
+				server = "[" + server + "]"
+			}
+			server += "#" + coreTopGroup
+		}
+		dns.Fallback = append(dns.Fallback, server)
+	}
+	if len(dns.Fallback) > 0 {
+		dns.FallbackFilter = map[string]any{
+			"geoip": geoReady, "geoip-code": "CN", "ipcidr": []string{"240.0.0.0/4", "0.0.0.0/32"},
+		}
 	}
 }
 
@@ -347,6 +377,12 @@ func coreConfigText(settings CoreSettings, controller, secret string) []byte {
 	}
 	if settings.Tun {
 		config.Tun, config.Dns = coreTunConfig()
+	}
+	if settings.Dns.Enabled {
+		if config.Dns == nil {
+			config.Dns = &coreDns{Enable: true}
+		}
+		config.Dns.apply(settings.Dns, settings.GeoReady)
 	}
 	addShare(&config, settings.Share)
 	data, _ := json.MarshalIndent(config, "", "  ")

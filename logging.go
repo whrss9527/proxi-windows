@@ -28,11 +28,31 @@ func setupLogger(path string) {
 
 // readLogTail 返回日志文件最后 maxLines 行。
 func readLogTail(path string, maxLines int) string {
-	data, err := os.ReadFile(path)
+	if maxLines <= 0 {
+		return ""
+	}
+	file, err := os.Open(path)
 	if err != nil {
 		return ""
 	}
-	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return ""
+	}
+	// 日志在启动时轮转，连续运行很久后可能很大。只读末尾，跳过不完整的首行。
+	start := max(0, info.Size()-maxLogBytes)
+	data, err := io.ReadAll(io.NewSectionReader(file, start, maxLogBytes))
+	if err != nil {
+		return ""
+	}
+	text := string(data)
+	if start > 0 {
+		if _, tail, ok := strings.Cut(text, "\n"); ok {
+			text = tail
+		}
+	}
+	lines := strings.Split(strings.TrimRight(strings.ToValidUTF8(text, ""), "\n"), "\n")
 	if len(lines) > maxLines {
 		lines = lines[len(lines)-maxLines:]
 	}

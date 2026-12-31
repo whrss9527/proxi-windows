@@ -114,6 +114,8 @@ type ConnectionsView struct {
 
 // connectionMonitor 记着内核的连接：正在进行的、最近的，以及按出口累计的流量。
 type connectionMonitor struct {
+	sampleTime time.Time
+
 	mutex   sync.Mutex
 	path    string
 	now     func() time.Time
@@ -151,6 +153,7 @@ func (monitor *connectionMonitor) ingest(snapshot CoreConnections, running bool)
 	monitor.mutex.Lock()
 	defer monitor.mutex.Unlock()
 	monitor.running = running
+	monitor.sampleTime = monitor.now()
 	if !running {
 		monitor.active, monitor.seen, monitor.session = nil, map[string]TrafficTotal{}, TrafficTotal{}
 		monitor.saveIfDue()

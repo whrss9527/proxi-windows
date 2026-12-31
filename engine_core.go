@@ -146,6 +146,9 @@ func (engine *Engine) coreSettings() CoreSettings {
 	settings.Port = engine.config.Core.Port
 	settings.TestUrl = engine.config.TestUrl
 	settings.GeoReady = engine.geoReady()
+	if engine.config.Dns.Enabled {
+		settings.Dns = engine.config.Dns.clone()
+	}
 	settings.CustomRules = customRuleLines(engine.config.CustomRules, engine.config.GroupNames())
 	for index := range engine.config.Profiles {
 		profile := &engine.config.Profiles[index]
@@ -533,7 +536,7 @@ func (engine *Engine) SelectGroupNode(name, node string) error {
 	return engine.SaveConfig(updated)
 }
 
-// GeoDue 表示需要下载地理数据：有按规则分流的订阅配置，启用了内置的国内直连或者用到 GEOIP / GEOSITE 的规则集，
+// GeoDue 表示需要下载地理数据：订阅需要按归属地选择备用 DNS，或要用内置的国内直连、GEOIP / GEOSITE 的规则集，
 // 数据还没下载，并且离上次尝试已过了重试间隔。
 func (engine *Engine) GeoDue() bool {
 	if engine.config == nil || !engine.geoNeeded() {
@@ -548,6 +551,9 @@ func (engine *Engine) GeoDue() bool {
 }
 
 func (engine *Engine) geoNeeded() bool {
+	if dns := engine.config.Dns; dns.Enabled && len(dns.Fallback) > 0 && engine.config.HasSubscriptions() {
+		return true
+	}
 	ruleMode := false
 	for index := range engine.config.Profiles {
 		if profile := &engine.config.Profiles[index]; profile.IsSubscription() && profile.Mode == "rule" {

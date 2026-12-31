@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -324,12 +325,12 @@ func (service *subscriptionService) SetMode(profileId, mode string) error {
 }
 
 // CheckSubscription 下载订阅检查地址是否可用，给编辑配置的对话框显示节点数和流量信息，不保存。
-func (service *subscriptionService) CheckSubscription(address string) (SubscriptionCheck, error) {
+func (service *subscriptionService) CheckSubscription(ctx context.Context, address string) (SubscriptionCheck, error) {
 	var paths []string
 	if err := service.onEngine(func() { paths = service.engine.DownloadPaths() }); err != nil {
 		return SubscriptionCheck{}, err
 	}
-	result, err := fetchSubscription(address, paths)
+	result, err := fetchSubscriptionContext(ctx, address, paths)
 	if err != nil {
 		return SubscriptionCheck{}, err
 	}

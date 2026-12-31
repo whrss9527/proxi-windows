@@ -3108,3 +3108,39 @@ body:has(.overlay) .toasts {
     transition: none !important;
   }
 }
+
+/* 与 Mac 互传和诊断报告 */
+.transfer-row, .transfer-row .checkbox-text { overflow-wrap: anywhere; min-width: 0; }
+.report-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  margin-bottom: 14px;
+  padding: 16px 18px;
+}
+.report-actions > div:first-child { flex: 1 1 290px; }
+.report-actions p { margin: 4px 0 0; }
+
+/* 网络监控 */
+.monitor-metrics, .monitor-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.monitor-metrics { padding: 16px 20px; gap: 14px 36px; }
+.monitor-metrics > div { min-width: 120px; }
+.monitor-metrics .caption { display: flex; align-items: center; gap: 4px; }
+.monitor-metrics .icon { color: var(--accent-text); }
+.monitor-metrics > div + div .icon { color: var(--success); }
+.monitor-metrics > span { margin-left: auto; }
+.monitor-metrics strong { display: block; font-size: 22px; font-weight: 550; margin-top: 4px; }
+.monitor-tools { margin-bottom: 12px; }
+.monitor-tools .input { flex: 1 1 160px; min-width: 0; }
+.monitor-tools label { display: flex; align-items: center; gap: 6px; }
+.monitor-tools input[type="checkbox"] { accent-color: var(--accent); }
+.monitor-table { overflow-x: auto; }
+.monitor-table table { width: 100%; border-collapse: collapse; text-align: right; white-space: nowrap; }
+.monitor-table th, .monitor-table td { padding: 12px 14px; }
+.monitor-table th { font-weight: 500; color: var(--text-2); }
+.monitor-table td { border-top: 1px solid var(--divider); }
+.monitor-table :is(td,th):first-child { text-align: left; }
+.monitor-table td:first-child { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+.monitor-table td .icon { vertical-align: middle; margin-right: 8px; color: var(--accent-text); }
+.monitor-table td[colspan] { text-align: center; white-space: normal; padding: 40px 16px; }

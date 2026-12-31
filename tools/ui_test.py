@@ -228,6 +228,122 @@ def main():
     print("全部通过")
 
 
+def run_dns_flows(page, config_path):
+    """关闭时能编辑映射，开启后可热加载。统一使用本机 DNS 地址。"""
+    dns = lambda: read_config(config_path)["dns"]
+    switch = 'button[data-setting="dns.enabled"]'
+    page.click("[data-action=dns-add]")
+    page.fill("#dns-domain", "EXAMPLE.com.")
+    page.fill("#dns-servers", "127.0.0.1:0")
+    page.click("[data-action=dns-save]")
+    check(wait_until(lambda: "无效" in page.inner_text("[data-dns-error]")), "DNS 映射拒绝错误端口")
+    check(page.input_value("#dns-domain") == "EXAMPLE.com." and not dns()["policies"], "保存失败保留输入，配置不变")
+    page.fill("#dns-servers", "127.0.0.1:5353，\n[::1]:5353")
+    page.click("[data-action=dns-save]")
+    page.wait_for_selector(".dialog", state="detached")
+    check(not dns()["enabled"] and dns()["policies"] == [{"domain": "example.com", "servers": ["127.0.0.1:5353", "[::1]:5353"]}], "关闭时可添加映射，整理域名和多个 DNS 服务器")
+    page.click("[data-action=dns-add]")
+    page.fill("#dns-domain", "example.COM")
+    page.fill("#dns-servers", "system")
+    page.click("[data-action=dns-save]")
+    check(wait_until(lambda: "已有 DNS 映射" in page.inner_text("[data-dns-error]")), "重复域名提示编辑原映射")
+    page.click(".dialog [data-action=dialog-cancel]")
+    page.click("[data-action=dns-edit]")
+    page.fill("#dns-domain", "+.corp.example")
+    page.fill("#dns-servers", "tls://127.0.0.1:853")
+    page.click("[data-action=dns-save]")
+    page.wait_for_selector(".dialog", state="detached")
+    check(dns()["policies"] == [{"domain": "+.corp.example", "servers": ["tls://127.0.0.1:853"]}], "编辑 DNS 映射替换原条目")
+    page.click("[data-action=dns-servers]")
+    page.fill("#dns-servers", "127.0.0.1")
+    page.fill("#dns-fallback", "")
+    page.click("[data-action=dns-save]")
+    page.wait_for_selector(".dialog", state="detached")
+    page.click(switch)
+    check(wait_until(lambda: not page.evaluate("app.saving") and dns()["enabled"] and not dns()["fallback"]), "启用自定义 DNS，允许不填备用服务器")
+    shot(page, "11c_dns")
+    page.click(switch)
+    check(wait_until(lambda: not page.evaluate("app.saving") and not dns()["enabled"]), "关闭自定义 DNS")
+    page.click("[data-action=dns-servers]")
+    page.click("[data-action=dns-reset]")
+    page.click("[data-action=dns-save]")
+    page.wait_for_selector(".dialog", state="detached")
+    check(dns()["nameservers"] == page.evaluate("app.state.defaults.dns.nameservers") and len(dns()["policies"]) == 1, "恢复 DNS 默认服务器保留映射")
+    page.click("[data-action=dns-delete]")
+    check(wait_until(lambda: not dns()["policies"] and not page.evaluate("app.saving")), "删除 DNS 映射")
+
+
+def run_mac_flows(page, api):
+    sample = {"format": 2, "profiles": [
+        {"kind": "http", "name": "办公环境", "host": "test.invalid", "port": 3128, "targets": ["environment", "git"]},
+        {"kind": "socks5", "name": "需登录", "host": "::1", "port": 1080, "hasPassword": True},
+        {"kind": "pac", "name": "办公脚本", "pacURL": "https://test.invalid/test.pac", "targets": ["system"]},
+    ]}
+    page.click("[data-action=mac-profiles]")
+    page.set_input_files("[data-mac-file]", {"name": "config.json", "mimeType": "application/json", "buffer": json.dumps(sample).encode()})
+    page.wait_for_selector("[data-mac-index]")
+    check(page.locator("[data-mac-index]").count() == 2 and "需要登录" in page.inner_text(".dialog"), "互传预览列出可导入项并说明跳过原因")
+    initial = api.call("GET", "/api/state")["config"]
+    check(not initial["profiles"], "预览不修改本机配置")
+    page.uncheck("[data-mac-index='1']")
+    shot(page, "mac_profiles")
+    page.click("[data-mac-action=submit]")
+    page.wait_for_selector(".dialog", state="detached")
+    saved = api.call("GET", "/api/state")
+    check(len(saved["config"]["profiles"]) == 1 and saved["status"]["state"] == "off" and saved["config"]["profiles"][0]["apply_to"] == ["env", "git"], "只追加选中配置，不自动使用")
+    page.click("[data-action=mac-profiles]")
+    page.click("[data-mac-action=export]")
+    page.wait_for_selector("[data-mac-index]")
+    with page.expect_download() as file:
+        page.click("[data-mac-action=submit]")
+    exported = json.loads(file.value.path().read_text(encoding="utf-8"))
+    check(set(exported) == {"format", "profiles"} and exported["profiles"][0]["targets"] == ["environment", "git"], "导出文件只含 Mac 配置列表")
+    api.call("PUT", "/api/config", initial)
+    page.reload()
+    page.wait_for_selector(".empty")
+    page.click("[data-page=monitor]")
+    page.wait_for_selector("[data-monitor-table]")
+    check(wait_until(lambda: page.evaluate("Boolean(monitor.sample)")), "网络监控可单独读取整机计数器")
+    page.click("[data-action=monitor-pause]")
+    check("已暂停" in page.inner_text("[data-monitor-metrics]"), "监控暂停并保留当前画面")
+    # 注入固定的两次累计值，检查同名应用合计、速度换算、筛选和排序。
+    page.evaluate("""() => {
+      const a = {running:true,core_time:1000,connections:[{id:"a",process:"A.exe",upload:512,download:0}]};
+      const b = {running:true,core_time:3000,connections:[
+        {id:"a",process:"A.exe",upload:1536,download:0},
+        {id:"b",process:"A.exe",upload:1024,download:0},
+        {id:"c",process:"B.exe",upload:20,download:4096},
+        {id:"d",process:"idle.exe",upload:0,download:0},
+      ]};
+      monitor.applications = applicationRates(a,b);
+      renderMonitorData();
+    }""")
+    check("B.exe" in page.inner_text(".monitor-table tbody tr >> nth=0") and "idle" not in page.inner_text(".monitor-table"), "按总活动量排序，默认隐藏空闲应用")
+    page.select_option("#monitor-sort", "upload")
+    first = page.inner_text(".monitor-table tbody tr >> nth=0")
+    check("A.exe" in first and "1.00 KB/s" in first and "2" in first, "同名进程合并，按上传速度排序")
+    page.uncheck("#monitor-active")
+    shot(page, "monitor")
+    page.fill("#monitor-search", "IDLE")
+    check(page.locator(".monitor-table tbody tr").count() == 1 and "idle.exe" in page.inner_text(".monitor-table"), "搜索应用名称忽略大小写")
+    page.click("[data-action=monitor-pause]")
+    page.click("[data-page=proxies]")
+    check(page.evaluate("!monitor.sample && !monitor.request && monitor.applications.length===0"), "离开页面时取消监控请求并释放样本")
+    page.click(".choice[data-action=add]")
+    page.fill(".dialog [data-field=host]", "127.0.0.1:8080")
+    held = []
+    page.route("**/api/test", lambda route: held.append(route))
+    page.click(".dialog [data-action=dialog-test]")
+    check(wait_until(lambda: (page.wait_for_timeout(10) or len(held)) > 0), "测试连接请求已发出")
+    page.fill(".dialog [data-field=port]", "8081")
+    check(page.is_enabled(".dialog [data-action=dialog-test]") and not page.inner_text(".dialog [data-test-result]"), "编辑地址后可立即重测并清空旧状态")
+    held.pop().fulfill(json={"ok": True, "message": "迟到的结果"})
+    page.wait_for_timeout(80)
+    check("迟到的结果" not in page.inner_text(".dialog") and not page.locator("#blocker").count(), "旧结果不覆盖新输入，取消测试不会误报断开")
+    page.unroute("**/api/test")
+    page.keyboard.press("Escape")
+
+
 def run_experience_flows(page):
     """用独立配置模拟慢操作、保存排队和失败，检查用户能看到的反馈。"""
     process, info = start_server(tempfile.mkdtemp(prefix="proxi-experience-"))
@@ -360,6 +476,7 @@ def run_flows(page, api, info, config_path):
     check(page.title() == "Proxi 设置", "窗口标题与程序查找设置窗口用的标题一致")
     check(page.locator(".choice").count() == 4, "空状态提供四种添加方式（含机场订阅）")
     shot(page, "01_empty")
+    run_mac_flows(page, api)
 
     # ---------- 自动检测并添加 ----------
     page.click(".choice[data-action=detect]")
@@ -679,6 +796,12 @@ def run_flows(page, api, info, config_path):
     check(info["http_proxy"] in page.inner_text(".kv >> nth=0"), "诊断页显示系统代理地址")
     check("测试崩溃" in page.inner_text(".log.crash"), "诊断页显示上次意外退出的记录")
     check("level=" in page.inner_text("#log"), "诊断页显示日志")
+    page.click("[data-action=copy-diagnostics]")
+    report = page.evaluate("navigator.clipboard.readText()")
+    check("最近日志" in report and "系统代理" in report and info["http_proxy"] not in report and "测试崩溃" not in report and "公司代理" not in report, "复制的诊断信息保留状态，隐去地址、名称与崩溃原文")
+    feedback = page.get_attribute(".report-actions [data-action=open-url]", "data-url")
+    check("/issues/new?body=" in feedback and state["version"] in feedback and info["http_proxy"] not in feedback, "反馈问题只预填版本与系统")
+    shot(page, "diagnostic_report")
     page.click("[data-action=clear-all]")
     page.click(".dialog [data-dialog-result=yes]")
     check(wait_until(lambda: not api.call("GET", "/api/dev/system")["system"]["proxy_enabled"]), "清除所有代理设置")
@@ -939,6 +1062,7 @@ def run_flows(page, api, info, config_path):
     check("写得不对" in page.inner_text("[data-custom-rule-error]"), "页面随状态刷新后提示还在")
     page.fill("[data-focus=custom-rule-value]", "")
     page.select_option("[data-focus=custom-rule-type]", "")
+    run_dns_flows(page, config_path)
     # 策略组：有订阅配置时代理页才显示；名字不能用内核保留的，自定义规则、规则集和其余流量可以指向它，改名后跟着改。
     policy_groups = lambda: read_config(config_path).get("policy_groups", [])
     page.click("[data-page=proxies]")

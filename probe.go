@@ -96,9 +96,9 @@ func probeHost(address string) string {
 
 // detectProxies 逐个探测候选端口是否是 HTTP / SOCKS5 代理。
 // 验证方式：让候选代理连回本机一个临时端口并转发随机口令，收到口令才算确认，不依赖外网。
-func detectProxies(listeners []Listener, timeout time.Duration) []DetectedProxy {
+func detectProxies(ctx context.Context, listeners []Listener, timeout time.Duration) []DetectedProxy {
 	candidates := proxyCandidates(listeners)
-	if len(candidates) == 0 {
+	if ctx.Err() != nil || len(candidates) == 0 {
 		return []DetectedProxy{}
 	}
 	verifier, err := newTunnelVerifier()
@@ -111,9 +111,14 @@ func detectProxies(listeners []Listener, timeout time.Duration) []DetectedProxy 
 	found := make([]bool, len(candidates))
 	semaphore := make(chan struct{}, probeConcurrency)
 	var waitGroup sync.WaitGroup
+scan:
 	for index, candidate := range candidates {
+		select {
+		case <-ctx.Done():
+			break scan
+		case semaphore <- struct{}{}:
+		}
 		waitGroup.Add(1)
-		semaphore <- struct{}{}
 		go func(index int, candidate Listener) {
 			defer waitGroup.Done()
 			defer func() { <-semaphore }()
@@ -121,8 +126,8 @@ func detectProxies(listeners []Listener, timeout time.Duration) []DetectedProxy 
 			var httpOk, httpAuth, socksOk, socksAuth bool
 			var inner sync.WaitGroup
 			inner.Add(2)
-			go func() { defer inner.Done(); httpOk, httpAuth = probeHttpProxy(address, verifier, timeout) }()
-			go func() { defer inner.Done(); socksOk, socksAuth = probeSocksProxy(address, verifier, timeout) }()
+			go func() { defer inner.Done(); httpOk, httpAuth = probeHttpProxy(ctx, address, verifier, timeout) }()
+			go func() { defer inner.Done(); socksOk, socksAuth = probeSocksProxy(ctx, address, verifier, timeout) }()
 			inner.Wait()
 			if !httpOk && !socksOk {
 				return
@@ -225,7 +230,7 @@ func (verifier *tunnelVerifier) Close() {
 }
 
 // waitTunnel 通过已建立的隧道发出口令，等临时端口收到。
-func (verifier *tunnelVerifier) waitTunnel(connection net.Conn, deadline time.Time) bool {
+func (verifier *tunnelVerifier) waitTunnel(ctx context.Context, connection net.Conn, deadline time.Time) bool {
 	token, arrived := verifier.expect()
 	if _, err := connection.Write([]byte(token)); err != nil {
 		verifier.forget(token)
@@ -234,18 +239,23 @@ func (verifier *tunnelVerifier) waitTunnel(connection net.Conn, deadline time.Ti
 	select {
 	case <-arrived:
 		return true
+	case <-ctx.Done():
+		verifier.forget(token)
+		return false
 	case <-time.After(time.Until(deadline)):
 		verifier.forget(token)
 		return false
 	}
 }
 
-func probeHttpProxy(address string, verifier *tunnelVerifier, timeout time.Duration) (isProxy, needsAuth bool) {
-	connection, err := net.DialTimeout("tcp", address, timeout)
+func probeHttpProxy(ctx context.Context, address string, verifier *tunnelVerifier, timeout time.Duration) (isProxy, needsAuth bool) {
+	connection, err := (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", address)
 	if err != nil {
 		return false, false
 	}
 	defer connection.Close()
+	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
+	defer stop()
 	deadline := time.Now().Add(timeout)
 	_ = connection.SetDeadline(deadline)
 	target := net.JoinHostPort("127.0.0.1", strconv.Itoa(verifier.port()))
@@ -258,7 +268,7 @@ func probeHttpProxy(address string, verifier *tunnelVerifier, timeout time.Durat
 	}
 	switch {
 	case response.StatusCode == http.StatusOK:
-		return verifier.waitTunnel(connection, deadline), false
+		return verifier.waitTunnel(ctx, connection, deadline), false
 	case response.StatusCode == http.StatusProxyAuthRequired:
 		return true, true
 	case response.Header.Get("Proxy-Agent") != "" || response.Header.Get("Via") != "":
@@ -268,12 +278,14 @@ func probeHttpProxy(address string, verifier *tunnelVerifier, timeout time.Durat
 	return false, false
 }
 
-func probeSocksProxy(address string, verifier *tunnelVerifier, timeout time.Duration) (isProxy, needsAuth bool) {
-	connection, err := net.DialTimeout("tcp", address, timeout)
+func probeSocksProxy(ctx context.Context, address string, verifier *tunnelVerifier, timeout time.Duration) (isProxy, needsAuth bool) {
+	connection, err := (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", address)
 	if err != nil {
 		return false, false
 	}
 	defer connection.Close()
+	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
+	defer stop()
 	deadline := time.Now().Add(timeout)
 	_ = connection.SetDeadline(deadline)
 	if _, err := connection.Write([]byte{5, 1, 0}); err != nil {
@@ -316,7 +328,7 @@ func probeSocksProxy(address string, verifier *tunnelVerifier, timeout time.Dura
 	if _, err := io.ReadFull(connection, make([]byte, addressLength+2)); err != nil {
 		return true, false
 	}
-	verifier.waitTunnel(connection, deadline)
+	verifier.waitTunnel(ctx, connection, deadline)
 	return true, false
 }
 
@@ -354,15 +366,15 @@ type TestResult struct {
 }
 
 // testProfileConnection 测试一套配置：填了代理服务器时经它测速，只有 PAC 时按 PAC 为测速地址选择的代理测速。
-func testProfileConnection(server, pac, testUrl string, timeout time.Duration) TestResult {
+func testProfileConnection(ctx context.Context, server, pac, testUrl string, timeout time.Duration) TestResult {
 	if server != "" {
-		return testProxyServer(server, testUrl, timeout)
+		return testProxyServer(ctx, server, testUrl, timeout)
 	}
-	return testPacProfile(pac, testUrl, timeout)
+	return testPacProfile(ctx, pac, testUrl, timeout)
 }
 
 // testProxyServer 先确认能连上代理端口，再经代理请求测速地址，记录请求耗时。
-func testProxyServer(server, testUrl string, timeout time.Duration) TestResult {
+func testProxyServer(ctx context.Context, server, testUrl string, timeout time.Duration) TestResult {
 	target, err := url.Parse(testUrl)
 	if err != nil || target.Host == "" {
 		return TestResult{Message: "测速地址格式不对：" + testUrl}
@@ -372,16 +384,16 @@ func testProxyServer(server, testUrl string, timeout time.Duration) TestResult {
 		return TestResult{Message: err.Error()}
 	}
 	// 能否连上代理端口很快就能知道，不用等满整个测速时间。
-	connection, err := net.DialTimeout("tcp", proxyUrl.Host, min(timeout, 3*time.Second))
+	connection, err := (&net.Dialer{Timeout: min(timeout, 3*time.Second)}).DialContext(ctx, "tcp", proxyUrl.Host)
 	if err != nil {
 		return TestResult{Message: "连不上代理 " + proxyUrl.Host + "：" + friendlyNetError(err)}
 	}
 	connection.Close()
-	return measureRequest(proxyUrl, testUrl, timeout)
+	return measureRequest(ctx, proxyUrl, testUrl, timeout)
 }
 
 // measureRequest 经 proxyUrl 请求测速地址并记录耗时，proxyUrl 为 nil 时直接访问。
-func measureRequest(proxyUrl *url.URL, testUrl string, timeout time.Duration) TestResult {
+func measureRequest(ctx context.Context, proxyUrl *url.URL, testUrl string, timeout time.Duration) TestResult {
 	transport := &http.Transport{
 		DialContext:           (&net.Dialer{Timeout: timeout}).DialContext,
 		TLSHandshakeTimeout:   timeout,
@@ -399,7 +411,7 @@ func measureRequest(proxyUrl *url.URL, testUrl string, timeout time.Duration) Te
 			return http.ErrUseLastResponse
 		},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, testUrl, nil)
 	if err != nil {
@@ -412,7 +424,8 @@ func measureRequest(proxyUrl *url.URL, testUrl string, timeout time.Duration) Te
 	if err != nil {
 		return TestResult{Millis: elapsed, Message: friendlyRequestError(err, timeout)}
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
+	// 已收到响应头，慢速或很大的正文不应拖延测速结果。
+	cancel()
 	response.Body.Close()
 	result := TestResult{Millis: elapsed, Status: response.StatusCode}
 	switch {
@@ -438,8 +451,11 @@ var errPacUnsupported = errors.New("不能执行 PAC 脚本")
 const pacRouteDirect = "DIRECT"
 
 // testPacProfile 先确认 PAC 脚本能下载，再按脚本为测速地址选择的代理（或直连）实际访问一次。
-func testPacProfile(pacUrl, testUrl string, timeout time.Duration) TestResult {
-	script, download := downloadPacScript(pacUrl, timeout)
+func testPacProfile(ctx context.Context, pacUrl, testUrl string, timeout time.Duration) TestResult {
+	script, download := downloadPacScript(ctx, pacUrl, timeout)
+	if ctx.Err() != nil {
+		return TestResult{Message: "测试已取消"}
+	}
 	if !download.Ok {
 		return download
 	}
@@ -459,19 +475,19 @@ func testPacProfile(pacUrl, testUrl string, timeout time.Duration) TestResult {
 		return download
 	}
 	if route == "" {
-		result := measureRequest(nil, testUrl, timeout)
+		result := measureRequest(ctx, nil, testUrl, timeout)
 		result.Route = pacRouteDirect
 		result.Message = "PAC 选择直连：" + result.Message
 		return result
 	}
-	result := testProxyServer(route, testUrl, timeout)
+	result := testProxyServer(ctx, route, testUrl, timeout)
 	result.Route = route
 	result.Message = "PAC 选择 " + route + "：" + result.Message
 	return result
 }
 
 // downloadPacScript 下载 PAC 脚本并检查内容，返回脚本和检查结果。
-func downloadPacScript(pacUrl string, timeout time.Duration) (string, TestResult) {
+func downloadPacScript(ctx context.Context, pacUrl string, timeout time.Duration) (string, TestResult) {
 	var body []byte
 	parsed, err := url.Parse(pacUrl)
 	if err != nil {
@@ -484,7 +500,11 @@ func downloadPacScript(pacUrl string, timeout time.Duration) (string, TestResult
 		}
 	} else {
 		client := &http.Client{Timeout: timeout, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
-		response, err := client.Get(pacUrl)
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, pacUrl, nil)
+		if err != nil {
+			return "", TestResult{Message: "PAC 地址格式不对"}
+		}
+		response, err := client.Do(request)
 		if err != nil {
 			return "", TestResult{Message: "下载 PAC 失败：" + friendlyRequestError(err, timeout)}
 		}

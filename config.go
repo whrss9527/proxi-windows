@@ -114,6 +114,7 @@ type Config struct {
 	PauseOnMetered  bool                 `json:"pause_on_metered"`
 	Core            CoreConfig           `json:"core"`
 	Tun             TunConfig            `json:"tun"`
+	Dns             DnsConfig            `json:"dns"`
 	PolicyGroups    []PolicyGroup        `json:"policy_groups"`
 	CustomRules     []CustomRule         `json:"custom_rules"`
 	RuleSets        []RuleSet            `json:"rule_sets"`
@@ -144,6 +145,7 @@ func defaultConfig() *Config {
 		UrlLinks:        true,
 		PauseOnMetered:  true,
 		Core:            CoreConfig{Port: defaultCorePort},
+		Dns:             defaultDnsConfig(),
 		PolicyGroups:    []PolicyGroup{},
 		CustomRules:     []CustomRule{},
 		Share:           ShareConfig{Port: defaultSharePort, KeepAwake: true},
@@ -212,6 +214,15 @@ const defaultConfigText = `// Proxi 配置文件。推荐在托盘菜单「设�
   // TUN 模式（虚拟网卡）：使用订阅配置时接管整台电脑的流量，不认系统代理的程序（游戏、命令行工具等）也走节点和分流规则；
   // 内核要以管理员权限运行，启动时确认一次
   "tun": { "enabled": false },
+
+  // 订阅使用的 DNS。只影响内核自己解析的域名，关闭时 TUN 继续用原来的默认 DNS。
+  // 域名映射示例：example.com 只匹配自身，+.example.com 包含所有子域名，*.example.com 只匹配一级子域名。
+  "dns": {
+    "enabled": false,
+    "policies": [
+      // { "domain": "+.corp.example", "servers": ["10.0.0.53", "10.0.0.54:5353"] }
+    ]
+  },
 
   // 策略组：给某类流量单独选节点，成员是正在使用的订阅里名字符合 filter（正则，不区分大小写，留空为全部节点）的节点。
   // type：select 手动选择 / url-test 自动选择延迟最低的 / fallback 故障转移 / load-balance 负载均衡；
@@ -384,6 +395,7 @@ func (config *Config) Clone() *Config {
 	copied.AutoSwitch.Rules = append([]NetRule{}, config.AutoSwitch.Rules...)
 	copied.PolicyGroups = append([]PolicyGroup{}, config.PolicyGroups...)
 	copied.CustomRules = append([]CustomRule{}, config.CustomRules...)
+	copied.Dns = config.Dns.clone()
 	if config.RuleSets != nil {
 		copied.RuleSets = append([]RuleSet{}, config.RuleSets...)
 	}
@@ -461,6 +473,7 @@ func normalizeConfig(config *Config) {
 	for index := range config.CustomRules {
 		normalizeCustomRule(&config.CustomRules[index], runtime.GOOS == "windows")
 	}
+	config.Dns.normalize()
 	config.Share.Allowed = strings.TrimSpace(config.Share.Allowed)
 	if config.Share.Port == 0 {
 		config.Share.Port = defaultSharePort
@@ -625,6 +638,9 @@ func validateConfig(config *Config) error {
 		}
 	}
 	if err := validateRuleSets(config); err != nil {
+		return err
+	}
+	if err := config.Dns.validate(); err != nil {
 		return err
 	}
 	if err := validateShare(config.Share, config.Core.Port); err != nil {

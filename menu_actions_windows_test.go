@@ -20,7 +20,7 @@ func menuDesignFixture() []MenuItem {
 		{Id: menuToggle, Text: "关闭代理\tCtrl+Alt+P"},
 		{Id: menuProfileBase, Text: "公司内网", Icon: "profile", Accent: "#16a34a", Radio: true, Checked: true},
 		{Id: menuProfileBase + 1, Text: "bywave", Icon: "profile", Accent: "#2563eb", Radio: true, Children: []MenuItem{{Id: 1001, Text: "自动选择（延迟最低）", Radio: true, Checked: true}, {Id: 1002, Text: "日本 01\t68 ms", Radio: true}}},
-		{Id: menuTest, Text: "测试代理连接"}, {Id: menuDiagnose, Text: "网址诊断…"},
+		{Id: menuTest, Text: "测试代理连接"}, {Id: menuDiagnose, Text: "网址诊断…"}, {Id: menuMonitor, Text: "网络监控…"},
 		{Id: menuTun, Text: "TUN 模式", Checked: true}, {Id: menuShare, Text: "局域网共享"},
 		{Id: menuFloating, Text: "悬浮网速按钮", Checked: true}, {Id: menuFloatingReset, Text: "重置悬浮位置"},
 		{Id: menuSettings, Text: "设置…", Default: true}, {Id: menuAutostart, Text: "开机自动启动", Checked: true},
