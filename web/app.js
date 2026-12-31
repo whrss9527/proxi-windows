@@ -183,28 +183,6 @@ function schedulePoll() {
   }, pollInterval);
 }
 
-// refreshConnections 读取连接页的内容，有变化时重绘。正在筛选时只重绘连接列表，不打断输入；fromPoll 时顺便按需重查出口 IP。
-async function refreshConnections(fromPoll = false) {
-  receiveConnections(await api("GET", "/api/connections"), { fromPoll });
-  if (fromPoll) {
-    autoCheckExits();
-  }
-}
-
-function receiveConnections(view, { fromPoll = false } = {}) {
-  const changed = JSON.stringify(view) !== JSON.stringify(app.connections);
-  app.connections = view;
-  if (!changed || app.page !== "connections") {
-    return;
-  }
-  const lists = document.querySelector("[data-connection-lists]");
-  if (fromPoll && isEditing() && lists) {
-    setHtml(lists, connectionListsView());
-    return;
-  }
-  renderPage({ fromPoll });
-}
-
 // autoCheckExits 在打开连接页时查一次出口 IP：直连的还没查过时查；经节点的还没查过，或者正在使用的订阅换了节点时重查。
 function autoCheckExits() {
   const view = app.connections;
@@ -225,43 +203,10 @@ function autoCheckExits() {
   }
 }
 
-// checkExit 查出口 IP（kind 是 proxy 或 direct），查完刷新连接页。
-async function checkExit(kind) {
-  app.exitChecking[kind] = true;
-  if (app.page === "connections") {
-    renderPage();
-  }
-  try {
-    receiveConnections(await api("POST", "/api/exit/check", { direct: kind === "direct" }));
-  } catch (error) {
-    if (error.status !== 0 && error.status !== 403) {
-      toast(error.message, "warning", "没有查到出口 IP");
-    }
-  }
-  delete app.exitChecking[kind];
-  if (app.page === "connections") {
-    renderPage();
-  }
-}
-
-// connectionOperation 执行连接页上的操作（断开、清空、清零），用返回的内容刷新页面。
-async function connectionOperation(path, body, successMessage) {
-  try {
-    receiveConnections(await api("POST", path, body));
-    if (successMessage) {
-      toast(successMessage);
-    }
-  } catch (error) {
-    if (error.status !== 0 && error.status !== 403) {
-      toast(error.message, "danger", "操作失败");
-    }
-  }
-}
-
 // openConnectionMenu 是一条连接的菜单：让这个网站（或程序）固定走某个去向、复制目标、诊断，正在进行的还可以断开。
-function openConnectionMenu(anchor, list, index) {
-  const view = app.connections;
-  const record = view && (list === "active" ? view.active : view.recent)[index];
+function openConnectionMenu(anchor) {
+  const {list, id} = anchor.dataset;
+  const record = app.connections?.[list]?.find(item => item.id === id);
   if (!record) {
     return;
   }
@@ -285,7 +230,7 @@ function openConnectionMenu(anchor, list, index) {
   if (items.length) {
     items.push({ separator: true });
   }
-  const target = record.port ? `${record.host}:${record.port}` : record.host;
+  const target = record.port ? joinHostPort(record.host, record.port) : record.host;
   items.push({
     label: "复制目标",
     icon: "copy",
@@ -297,11 +242,19 @@ function openConnectionMenu(anchor, list, index) {
   });
   if (record.host) {
     const scheme = record.port === "80" ? "http" : "https";
-    const port = record.port && record.port !== "80" && record.port !== "443" ? `:${record.port}` : "";
-    items.push({ label: `诊断 ${record.host}`, icon: "stethoscope", action: () => startDiagnose(`${scheme}://${record.host}${port}/`, record.share ? "device" : "pc") });
+    const host = record.host.includes(":") && !record.host.startsWith("[") ? `[${record.host}]` : record.host;
+    const address = record.port && record.port !== "80" && record.port !== "443" ? target : host;
+    items.push({ label: `诊断 ${record.host}`, icon: "stethoscope", action: () => startDiagnose(`${scheme}://${address}/`, record.share ? "device" : "pc") });
   }
-  if (list === "active") {
-    items.push({ separator: true }, { label: "断开这条连接", icon: "close", danger: true, action: () => connectionOperation("/api/connections/close", { id: record.id }, "已断开") });
+  // 空 id 表示全部断开，绝不能从单条连接的菜单发出。
+  if (list === "active" && id) {
+    items.push({ separator: true }, { label: "断开这条连接", icon: "close", danger: true, disabled: Boolean(connectionPending), action: () => {
+      if (!app.connections?.active.some(item => item.id === id)) {
+        toast("连接已经结束", "info");
+        return;
+      }
+      connectionOperation("/api/connections/close", { id }, "已断开");
+    } });
   }
   openMenu(anchor, items);
 }
@@ -434,6 +387,10 @@ function renderPage({ fromPoll = false, animate = false } = {}) {
   }
   // 监控数据独立刷新，其他设置或托盘状态变化时保留搜索、排序和键盘焦点。
   if (!animate && app.page === "monitor" && page.querySelector("[data-monitor-table]")) return;
+  if (!animate && app.page === "connections" && app.config && page.querySelector("[data-connection-lists]")) {
+    updateConnectionPage();
+    return;
+  }
   if (animate) {
     const fresh = document.createElement("div");
     fresh.className = "page";
@@ -454,6 +411,7 @@ function renderPage({ fromPoll = false, animate = false } = {}) {
   const typing = (focusId || focusKey) && active.tagName === "INPUT" ? { value: active.value, start: active.selectionStart, end: active.selectionEnd } : null;
   setHtml(page, pageRenderers[app.page]());
   if (app.page === "monitor") renderMonitorData();
+  if (app.page === "connections") updateConnectionPage();
   if (focusId || focusKey || focusSetting) {
     const target = focusId ? document.getElementById(focusId) : focusKey ? page.querySelector(`[data-focus="${CSS.escape(focusKey)}"]`) : page.querySelector(`[data-setting="${CSS.escape(focusSetting)}"]`);
     if (target) {
@@ -484,6 +442,7 @@ function goto(pageId) {
   }
   cancelHotkeyRecording();
   if (app.page === "monitor" && pageId !== "monitor") stopMonitor(true);
+  if (app.page === "connections" && pageId !== "connections") leaveConnections();
   app.page = pageId;
   renderNav();
   renderPage({ animate: true });
@@ -1701,13 +1660,14 @@ const actions = {
     }
   },
   "connections-close-all": async () => {
-    const confirmed = await confirmDialog({ title: "断开全部连接？", message: "正在下载、看视频的连接会中断，大多数程序会自己重新连接。", confirmText: "全部断开", danger: true });
+    const confirmed = await confirmDialog({ title: "断开全部连接？", message: "包括筛选结果以外和其他页的所有连接。正在下载、看视频的连接会中断，大多数程序会自己重新连接。", confirmText: "全部断开", danger: true });
     if (confirmed) {
       connectionOperation("/api/connections/close", { id: "" }, "已断开全部连接");
     }
   },
   "connections-clear": () => connectionOperation("/api/connections/clear"),
-  "connection-menu": (element) => openConnectionMenu(element, element.dataset.list, Number(element.dataset.index)),
+  "connection-menu": openConnectionMenu,
+  "connections-page": changeConnectionPage,
   "rule-library": () => openRuleLibrary(),
   "rule-sets-update-all": () => updateAllRuleSets(),
   "rule-set-toggle": (element) => saveConfig((config) => {
@@ -1999,10 +1959,8 @@ document.addEventListener("change", (event) => {
 document.addEventListener("input", (event) => {
   if (event.target.matches('[data-focus="connections-filter"]')) {
     app.connectionsFilter = event.target.value;
-    const lists = document.querySelector("[data-connection-lists]");
-    if (lists && app.connections) {
-      setHtml(lists, connectionListsView());
-    }
+    connectionPages.active = connectionPages.recent = 0;
+    updateConnectionLists();
     return;
   }
   if (event.target.matches('[data-focus="rule-set-name"], [data-focus="rule-set-url"]')) {
@@ -2029,6 +1987,15 @@ document.addEventListener("input", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
+  if (app.page === "connections" && event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f" && !topDialog() && !event.isComposing) {
+    const filter = document.querySelector("[data-focus=connections-filter]");
+    if (filter) {
+      event.preventDefault();
+      closeMenu();
+      filter.select();
+    }
+    return;
+  }
   if (event.key === "Enter" && event.target.matches('[data-focus="custom-rule-value"]')) {
     submitCustomRule();
     return;

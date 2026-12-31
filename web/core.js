@@ -371,11 +371,17 @@ function confirmDialog({ title, message, confirmText = "确定", danger = false 
 // ---------- 弹出菜单 ----------
 
 let openMenuElement = null;
+let menuAnchor = null;
 
-function closeMenu() {
+function closeMenu(restoreFocus = false) {
   if (openMenuElement) {
     openMenuElement.remove();
     openMenuElement = null;
+    const anchor = menuAnchor;
+    menuAnchor = null;
+    if (restoreFocus === true && anchor && anchor.isConnected) {
+      anchor.focus({ preventScroll: true });
+    }
   }
 }
 
@@ -403,12 +409,13 @@ function openMenu(anchor, items) {
   menu.style.left = `${left}px`;
   menu.style.top = `${top}px`;
   openMenuElement = menu;
+  menuAnchor = anchor;
   menu.addEventListener("click", (event) => {
     const button = event.target.closest("[data-menu-index]");
     if (!button) {
       return;
     }
-    closeMenu();
+    closeMenu(true);
     const item = items[Number(button.dataset.menuIndex)];
     if (item && item.action) {
       item.action();
@@ -433,8 +440,16 @@ document.addEventListener("keydown", (event) => {
   const items = [...openMenuElement.querySelectorAll(".menu-item:not(:disabled)")];
   const index = items.indexOf(document.activeElement);
   if (event.key === "Escape") {
+    event.preventDefault();
     event.stopPropagation();
-    closeMenu();
+    closeMenu(true);
+  } else if (event.key === "Tab") {
+    closeMenu(true);
+  } else if (!items.length) {
+    return;
+  } else if (event.key === "Home" || event.key === "End") {
+    event.preventDefault();
+    items[event.key === "Home" ? 0 : items.length - 1].focus();
   } else if (event.key === "ArrowDown") {
     event.preventDefault();
     items[(index + 1) % items.length].focus();

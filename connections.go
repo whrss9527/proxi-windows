@@ -104,12 +104,13 @@ type TrafficView struct {
 
 // ConnectionsView 是连接页的内容。Session 是内核这次运行以来经过它的总流量。
 type ConnectionsView struct {
-	Running bool               `json:"running"`
-	Active  []ConnectionRecord `json:"active"`
-	Recent  []ConnectionRecord `json:"recent"`
-	Session TrafficTotal       `json:"session"`
-	Traffic TrafficView        `json:"traffic"`
-	Exit    ExitView           `json:"exit"`
+	Running     bool               `json:"running"`
+	ActiveTotal int                `json:"active_total"`
+	Active      []ConnectionRecord `json:"active"`
+	Recent      []ConnectionRecord `json:"recent"`
+	Session     TrafficTotal       `json:"session"`
+	Traffic     TrafficView        `json:"traffic"`
+	Exit        ExitView           `json:"exit"`
 }
 
 // connectionMonitor 记着内核的连接：正在进行的、最近的，以及按出口累计的流量。
@@ -170,7 +171,7 @@ func (monitor *connectionMonitor) ingest(snapshot CoreConnections, running bool)
 	for _, connection := range snapshot.Connections {
 		record := connectionRecord(connection)
 		active = append(active, record)
-		previous := monitor.seen[record.Id]
+		previous, wasActive := monitor.seen[record.Id]
 		seen[record.Id] = TrafficTotal{Upload: record.Upload, Download: record.Download}
 		if up, down := max(0, record.Upload-previous.Upload), max(0, record.Download-previous.Download); up > 0 || down > 0 {
 			total := monitor.stats.Outbounds[record.outbound()]
@@ -181,7 +182,8 @@ func (monitor *connectionMonitor) ingest(snapshot CoreConnections, running bool)
 		}
 		if position, found := positions[record.Id]; found {
 			monitor.recent[position] = record
-		} else {
+		} else if !wasActive {
+			// 超过历史上限或已被清空的长连接仍在活跃，不能在下一轮重新当作新连接。
 			fresh = append(fresh, record)
 		}
 	}
@@ -255,11 +257,12 @@ func (monitor *connectionMonitor) view() ConnectionsView {
 	monitor.mutex.Lock()
 	defer monitor.mutex.Unlock()
 	view := ConnectionsView{
-		Running: monitor.running,
-		Active:  append([]ConnectionRecord{}, monitor.active[:min(len(monitor.active), connectionListLimit)]...),
-		Recent:  append([]ConnectionRecord{}, monitor.recent...),
-		Session: monitor.session,
-		Traffic: TrafficView{Since: monitor.stats.Since, Outbounds: []OutboundTraffic{}},
+		Running:     monitor.running,
+		ActiveTotal: len(monitor.active),
+		Active:      append([]ConnectionRecord{}, monitor.active[:min(len(monitor.active), connectionListLimit)]...),
+		Recent:      append([]ConnectionRecord{}, monitor.recent...),
+		Session:     monitor.session,
+		Traffic:     TrafficView{Since: monitor.stats.Since, Outbounds: []OutboundTraffic{}},
 	}
 	for name, total := range monitor.stats.Outbounds {
 		view.Traffic.Outbounds = append(view.Traffic.Outbounds, OutboundTraffic{Name: name, TrafficTotal: total})

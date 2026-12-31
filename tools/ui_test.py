@@ -409,6 +409,94 @@ def run_mac_flows(page, api):
     page.keyboard.press("Escape")
 
 
+def run_connection_flows(page):
+    """连接页用固定的两份快照模拟刷新和断开，不依赖内核或公网出口查询。"""
+    records = [{"id": f"id-{i}", "host": f"app-{i}.example", "process": f"test{i}.exe", "port": "443",
+                "network": "TCP", "chains": ["DIRECT"], "rule": "Match", "upload": 1, "download": i,
+                "start": "2026-11-01T00:00:00Z"} for i in range(500)]
+    view = {"active": records, "active_total": 531, "recent": records[:200], "running": True, "session": {},
+            "traffic": {"outbounds": []}, "exit": {"proxy": {"error": "离线"}, "direct": {"error": "离线"}}}
+    close = []
+    page.route("**/api/connections", lambda route: route.fulfill(json=view))
+    page.route("**/api/connections/close", lambda route: close.append(route))
+    try:
+        page.click("[data-page=connections]")
+        active = "[data-connections=active]"
+        recent = "[data-connections=recent]"
+        search = "[data-focus=connections-filter]"
+        page.wait_for_selector(f"{active} .connection")
+        check(page.locator(f"{active} .connection").count() == 40 and "531" in page.inner_text(active), "连接按页展示并说明实际连接总数")
+        page.click(f"{recent} [data-step='1']")
+        check("app-40.example" in page.inner_text(recent) and "app-0.example" in page.inner_text(active), "最近和进行中的连接独立翻页")
+        page.keyboard.press("Control+f")
+        kept = page.evaluate("""() => {
+            const input = document.activeElement;
+            const row = document.querySelector(".connection");
+            const next = clone(app.connections);
+            next.active[0].download += 10000;
+            receiveConnections(next);
+            return input.matches("[data-focus=connections-filter]") && document.activeElement === input && row.isConnected && row.innerText.includes("9.8 KB");
+        }""")
+        check(kept, "刷新流量保留空搜索框焦点和原来的连接行")
+        page.fill(search, "TEST499")
+        check(page.locator(f"{active} .connection").count() == 1 and "app-499.example" in page.inner_text(active), "搜索覆盖所有收到的连接，忽略程序名大小写")
+        page.fill(search, "app-1.example")
+        page.click(f"{active} [data-action=connection-menu]")
+        # 菜单打开期间列表顺序变化，断开仍应使用原来那条连接的 id。
+        page.evaluate("() => { const view = clone(app.connections); view.active.reverse(); receiveConnections(view); }")
+        page.click(".menu-item:has-text('断开这条连接')")
+        check(wait_until(lambda: bool(close) or page.wait_for_timeout(20)) and close[0].request.post_data_json == {"id": "id-1"}, "刷新重排后断开操作仍指向所选连接")
+        check(page.is_disabled(f"{active} [data-action=connection-menu]") and "正在断开" in page.inner_text("[data-connection-status]"), "等待断开时反馈状态并阻止重复操作")
+        view["active"] = [r for r in records if r["id"] != "id-1"]
+        view["active_total"] -= 1
+        close.pop().fulfill(json=view)
+        check(wait_until(lambda: page.locator(f"{active} .connection").count() == 0 and "app-1.example" in page.inner_text(recent)), "断开后保留筛选条件和最近记录")
+        page.click(f"{recent} [data-action=connection-menu]")
+        check(not page.locator(".menu-item:has-text('断开这条连接')").count(), "最近记录菜单没有断开操作")
+        page.keyboard.press("Escape")
+        check(page.locator(f"{recent} [data-action=connection-menu]:focus").count() == 1, "关闭菜单后焦点回到原来那条记录")
+        page.click("[data-page=proxies]")
+        check(page.evaluate("!app.connections && !connectionRequest"), "离开连接页释放快照和在途查询")
+    finally:
+        page.unroute("**/api/connections")
+        page.unroute("**/api/connections/close")
+
+
+def run_node_flows(page):
+    """使用模拟节点覆盖跨页筛选、输入法、排序和定位，无需订阅或访问网络。"""
+    nodes = [{"name": f"香港 {i:03}", "type": "HTTP", "tested": True, "alive": True, "delay": 1000 - i}
+             for i in range(1000)]
+    selected = nodes[-1]["name"]
+    pattern = "**/api/subscriptions/*/nodes"
+    page.route(pattern, lambda route: route.fulfill(json={"nodes": nodes, "selected": selected}))
+    try:
+        page.evaluate("() => { openNodesDialog(app.config.profiles[0].id); }")
+        search = ".dialog [data-focus=node-search]"
+        page.wait_for_selector(search)
+        check(page.locator(".node").count() == 51 and "1–50 / 1000" in page.inner_text(".node-results"), "千条节点仅挂载当前页和自动选择")
+        page.click("[data-action=nodes-current]")
+        check(page.locator(".node:focus").get_attribute("data-node") == selected, "可直接定位到未在本页的已选节点")
+        page.keyboard.press("Control+f")
+        check(page.locator(search + ":focus").count() == 1, "Ctrl+F 从末页返回搜索")
+        page.fill(search, "998")
+        check(page.locator(".node").count() == 1 and "998" in page.inner_text(".node"), "节点搜索包含当前页之外的结果")
+        page.dispatch_event(search, "keydown", {"key": "Escape", "isComposing": True})
+        check(page.input_value(search) == "998", "输入法组词期间 Esc 不清空搜索也不关闭对话框")
+        page.keyboard.press("Escape")
+        check(not page.input_value(search) and page.locator(".node").count() == 51, "Esc 先清空搜索并回第一页")
+        page.keyboard.press("PageDown")
+        check(page.locator(".node:focus").get_attribute("data-node") == "香港 050", "节点列表 PageDown 聚焦下一页首项")
+        page.keyboard.press("ArrowUp")
+        check(page.locator(".node:focus").get_attribute("data-node") == "香港 049", "节点列表向上能回到前一页末项")
+        page.click("[data-action=nodes-sort]")
+        check(page.locator(".node").nth(1).get_attribute("data-node") == selected, "按延迟在全部节点中排序后分页")
+        check(page.locator(".dialog-body").evaluate("body => body.scrollWidth <= body.clientWidth"), "节点翻页在小窗口无需横向滚动")
+        page.keyboard.press("Escape")
+        check(not page.locator(".dialog").count(), "无搜索词时 Esc 关闭节点对话框")
+    finally:
+        page.unroute(pattern)
+
+
 def run_experience_flows(page):
     """用独立配置模拟慢操作、保存排队和失败，检查用户能看到的反馈。"""
     process, info = start_server(tempfile.mkdtemp(prefix="proxi-experience-"))
@@ -508,6 +596,8 @@ def run_experience_flows(page):
         for name in ["proxies", "network", "general", "system", "about"]:
             page.click(f"[data-page={name}]")
             check(not page.evaluate("document.documentElement.scrollWidth > innerWidth"), f"紧凑窗口的 {name} 页面无需横向滚动")
+        run_connection_flows(page)
+        run_node_flows(page)
     finally:
         page.unroute("**/api/on")
         page.unroute("**/api/config")
@@ -1203,7 +1293,9 @@ def run_flows(page, api, info, config_path):
         check(page.locator(".dialog .node").nth(4).locator(".badge").inner_text() == "超时", "按延迟排序时连不上的节点排在后面")
         page.fill(".dialog [data-focus=node-search]", "日本")
         check(page.locator(".dialog .node").count() == 1, "搜索节点")
-        page.click(".dialog .node:has-text('日本 01')")
+        page.keyboard.press("ArrowDown")
+        check(page.locator(".dialog .node:focus").count() == 1, "搜索后方向键定位到匹配节点")
+        page.keyboard.press("Enter")
         check(wait_until(lambda: page.locator(".dialog .node[aria-pressed=true]:has-text('日本 01')").count() == 1), "选中节点")
         check(wait_until(lambda: next(p for p in read_config(config_path)["profiles"] if p["name"] == "测试机场").get("node") == "日本 01"), "选中的节点写入配置文件")
         page.click(".dialog [data-action=nodes-use]")
