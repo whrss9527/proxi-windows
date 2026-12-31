@@ -68,7 +68,7 @@ jobs:
         run: |
           VERSION=$(sed -n 's/^const coreVersion = "\(.*\)"$/\1/p' core_config.go)
           curl -fsSL -o "$RUNNER_TEMP/mihomo.zip" "https://github.com/MetaCubeX/mihomo/releases/download/$VERSION/mihomo-windows-amd64-v1-$VERSION.zip"
-          unzip -o "$RUNNER_TEMP/mihomo.zip" -d "$RUNNER_TEMP/mihomo"
+          pwsh -NoProfile -Command 'Expand-Archive -LiteralPath "$env:RUNNER_TEMP/mihomo.zip" -DestinationPath "$env:RUNNER_TEMP/mihomo" -Force'
           mv "$RUNNER_TEMP/mihomo/mihomo-windows-amd64-v1.exe" "$RUNNER_TEMP/mihomo/mihomo.exe"
           "$RUNNER_TEMP/mihomo/mihomo.exe" -v
           echo "PROXI_CORE=$(cygpath -w "$RUNNER_TEMP/mihomo/mihomo.exe")" >> "$GITHUB_ENV"
