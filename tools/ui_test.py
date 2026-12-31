@@ -287,8 +287,20 @@ def run_mac_flows(page, api):
     check(not initial["profiles"], "预览不修改本机配置")
     page.uncheck("[data-mac-index='1']")
     shot(page, "mac_profiles")
+    # 保留导入前的状态请求，等导入完成后再返回。
+    held = []
+    page.evaluate("clearTimeout(pollTimer)")
+    page.route("**/api/state", lambda route: held.append(route), times=1)
+    with page.expect_request("**/api/state", timeout=5000):
+        page.evaluate("() => { window.oldPoll = refreshState(true); }")
+    if not wait_until(lambda: bool(held) or page.wait_for_timeout(20)):
+        raise RuntimeError("没有收到导入前的状态请求")
+    stale = held[0].fetch()
     page.click("[data-mac-action=submit]")
     page.wait_for_selector(".dialog", state="detached")
+    held[0].fulfill(response=stale)
+    page.evaluate("window.oldPoll")
+    check(page.evaluate("app.config.profiles.length") == 1, "延迟到达的旧状态不会覆盖刚导入的配置")
     saved = api.call("GET", "/api/state")
     check(len(saved["config"]["profiles"]) == 1 and saved["status"]["state"] == "off" and saved["config"]["profiles"][0]["apply_to"] == ["env", "git"], "只追加选中配置，不自动使用")
     page.click("[data-action=mac-profiles]")
