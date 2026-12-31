@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -228,6 +231,100 @@ func TestSettingsTestAndDetect(t *testing.T) {
 	if status != http.StatusOK || len(detected.Proxies) < 2 {
 		t.Errorf("应检测到两个假代理：%s", data)
 	}
+}
+
+// 订阅共用一个端口，即使端口有可用的代理，也不能把它的结果当成未启用的订阅。
+func TestSettingsSavedProfileTest(t *testing.T) {
+	fixture := newSettingsFixture(t, "")
+	defer fixture.backend.Close()
+	testUrl, stop, err := startFakeTestServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	config := fixture.backend.engine.Config().Clone()
+	config.Core.Port = fixture.backend.httpProxy.Port()
+	config.TestUrl = testUrl
+	config.Profiles = []Profile{
+		{Name: "订阅", Subscription: "https://example.invalid/feed"},
+		{Name: "普通代理", Server: fixture.backend.httpProxy.Address()},
+	}
+	if status, data := fixture.request(t, "PUT", "/api/config", config, nil); status != http.StatusOK {
+		t.Fatalf("保存失败：%s", data)
+	}
+	for _, item := range []struct {
+		name    string
+		status  int
+		message string
+	}{
+		{"订阅", http.StatusBadRequest, "请先启用该订阅配置再测速"},
+		{"已删除", http.StatusBadRequest, "找不到要测速的配置"},
+		{"普通代理", http.StatusOK, `"ok":true`},
+	} {
+		status, data := fixture.request(t, "POST", "/api/test", map[string]string{"profile": item.name}, nil)
+		if status != item.status || !strings.Contains(string(data), item.message) {
+			t.Errorf("按名称测速 %s：%d %s", item.name, status, data)
+		}
+	}
+}
+
+// 通过真实内核测速，只接受当前启用的订阅。请求期间即使测速站点正常返回，切换配置后也应丢弃旧结果。
+func TestSettingsSubscriptionTestTarget(t *testing.T) {
+	binary := requireCoreBinary(t)
+	port, _ := freeProxyPort()
+	fixture := newSettingsFixture(t, "")
+	defer fixture.backend.Close()
+	if err := linkDevCore(fixture.backend.engine.paths, binary); err != nil {
+		t.Fatal(err)
+	}
+	var turnOff atomic.Bool
+	website := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 内核也会自动访问测速地址，只在客户端主动测速时关闭代理。
+		if r.UserAgent() == appName+"/"+appVersion && turnOff.Load() {
+			if err := fixture.backend.TurnOff(); err != nil {
+				t.Error(err)
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer website.Close()
+	nodes := map[string]*countingProxy{"节点 A": startCountingProxy(t, strings.TrimPrefix(website.URL, "http://"))}
+	sub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, nodesYaml(nodes, "节点 A"))
+	}))
+	defer sub.Close()
+	config := fixture.backend.engine.Config().Clone()
+	config.Core.Port = port
+	config.TestUrl = fmt.Sprintf("http://%s/generate_204", coreTestHost)
+	config.Profiles = []Profile{
+		{Name: "订阅 A", Subscription: sub.URL + "/a", Mode: "global"},
+		{Name: "订阅 B", Subscription: sub.URL + "/b", Mode: "global"},
+	}
+	if status, data := fixture.request(t, "PUT", "/api/config", config, nil); status != http.StatusOK {
+		t.Fatalf("保存失败：%s", data)
+	}
+	for _, profile := range fixture.backend.engine.Config().Profiles {
+		if err := fixture.backend.UpdateSubscription(profile.Id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fixture.backend.UseProfile("订阅 A"); err != nil {
+		t.Fatal(err)
+	}
+	test := func(name string, expected int, message string) {
+		t.Helper()
+		if err := fixture.backend.core.Wait(fixture.backend.engine.CoreGeneration(), coreWaitTimeout); err != nil {
+			t.Fatal(err)
+		}
+		status, data := fixture.request(t, "POST", "/api/test", map[string]string{"profile": name}, nil)
+		if status != expected || !strings.Contains(string(data), message) {
+			t.Errorf("按名称测速 %s：%d %s", name, status, data)
+		}
+	}
+	test("订阅 B", http.StatusBadRequest, "请先启用该订阅配置再测速")
+	test("订阅 a", http.StatusOK, `"ok":true`)
+	turnOff.Store(true)
+	test("订阅 A", http.StatusConflict, "测速期间配置已变化")
 }
 
 func TestSettingsOpenUrlRestricted(t *testing.T) {

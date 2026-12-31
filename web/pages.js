@@ -259,24 +259,11 @@ function heroView() {
       : html`<span class="mono">${describeServer(profile)}</span>`;
     const tun = app.state.core.tun && app.state.core.tun.active ? html`<span class="chip" title="TUN 模式：接管全部流量">TUN</span>` : "";
     subtitle = html`<strong style="color:var(--text)">${profile.name}</strong>${server}<span class="chips">${status.applied.map((label) => html`<span class="chip">${label}</span>`)}${tun}</span>`;
-    const latency = app.latency[profile.id];
     if (status.health === "down") {
       title = "代理连接异常";
       track = amberTrack;
-      health = html`<span class="dot" style="background:var(--danger)"></span><span style="color:var(--danger)">连不上代理服务器：${status.health_message}</span>`;
-    } else if (latency && latency.running) {
-      health = html`<span class="spinner" style="width:12px;height:12px"></span>正在测速…`;
-    } else if (latency && latency.ok && latency.millis) {
-      health = html`<span class="dot" style="background:var(--success)"></span>连接正常，延迟 <span class="numeric">${latency.millis} ms</span>${latency.route ? html`<span class="faint">（${routeText(latency)}）</span>` : ""}`;
-    } else if (latency && latency.ok) {
-      health = html`<span class="dot" style="background:var(--success)"></span>${latency.message}`;
-    } else if (latency) {
-      health = html`<span class="dot" style="background:var(--danger)"></span><span style="color:var(--danger)">${latency.message}</span>`;
-    } else if (status.health === "ok") {
-      health = html`<span class="dot" style="background:var(--success)"></span>代理服务器可以连接`;
-    } else {
-      health = html`<span class="muted">代理设置已开启，尚未检测连接</span>`;
     }
+    health = profileHealth(profile, status);
   } else if (status.state === "external") {
     track = amberTrack;
     checked = true;
@@ -315,7 +302,7 @@ function heroView() {
           ${saveExternal ? html`<button class="button" data-action="save-external">${icon("plus")}保存为配置</button>` : ""}
         </div>` : ""}
         ${hotkey ? html`<span class="caption faint" style="display:flex;gap:6px;align-items:center">快捷键 ${hotkeyKeys(hotkey)}</span>` : ""}
-        ${speedView()}
+        <span data-profile-speed style="display:contents">${speedView()}</span>
       </div>
     </div>`;
 }
@@ -349,6 +336,25 @@ function speedView() {
   }
   const title = speed.mode === "core" ? "实时网速：只算经过内置代理内核的流量" : "实时网速：这台电脑所有网卡的总速度";
   return html`<span class="caption muted numeric hero-speed" title="${title}"><span>↑ ${formatSpeed(speed.upload)}</span><span>↓ ${formatSpeed(speed.download)}</span></span>`;
+}
+
+function profileHealth(profile, status) {
+  const latency = app.latency[profile.id];
+  if (status.health === "down") {
+    return html`<span class="dot" style="background:var(--danger)"></span><span style="color:var(--danger)">连不上代理服务器：${status.health_message}</span>`;
+  } else if (latency && latency.running) {
+    return html`<span class="spinner" style="width:12px;height:12px"></span>正在测速…`;
+  } else if (latency && latency.ok && latency.millis) {
+    return html`<span class="dot" style="background:var(--success)"></span>连接正常，延迟 <span class="numeric">${latency.millis} ms</span>${latency.route ? html`<span class="faint">（${routeText(latency)}）</span>` : ""}`;
+  } else if (latency && latency.ok) {
+    return html`<span class="dot" style="background:var(--success)"></span>${latency.message}`;
+  } else if (latency) {
+    return html`<span class="dot" style="background:var(--danger)"></span><span style="color:var(--danger)">${latency.message}</span>`;
+  } else if (status.health === "ok") {
+    return html`<span class="dot" style="background:var(--success)"></span>代理服务器可以连接`;
+  } else {
+    return html`<span class="muted">代理设置已开启，尚未检测连接</span>`;
+  }
 }
 
 function latencyBadge(profile) {
@@ -861,14 +867,7 @@ function proxiesPage() {
     ${profiles.length === 0 && app.state.status.state === "off" ? "" : heroView()}
     ${shareBanner()}
     ${profiles.length === 0 ? html`<div style="margin-top:16px">${emptyView()}</div>` : html`
-      <div class="section-title">代理配置
-        <div class="actions">
-          <button class="button subtle" data-action="test-all">${icon("gauge")}全部测速</button>
-          <button class="button subtle" data-action="detect">${icon("search")}检测本机代理</button>
-          <button class="button accent" data-action="add">${icon("plus")}添加</button>
-        </div>
-      </div>
-      <div class="stack">${profiles.map((profile, index) => profileRow(profile, index))}</div>
+      ${profileBrowser()}
       <p class="caption muted" data-tray-click-hint style="margin:14px 2px 0">${trayClickHint()}，右键托盘图标可以快速切换配置。</p>
       ${policyGroupsView()}`}`;
 }
@@ -1311,7 +1310,8 @@ function diagnosePage() {
       ${job ? job.rows.map(diagnoseRowView) : html`<p class="caption muted" style="margin:0">填好网址点「开始诊断」。</p>`}
     </div>
     <div class="section-title">结论</div>
-    <div class="card diagnose-verdict">${diagnoseVerdictView(job)}</div>`;
+    <div class="card diagnose-verdict">${diagnoseVerdictView(job)}</div>
+    ${job?.verdict && !job.running ? reportActions(true) : ""}`;
 }
 
 // ---------- 自动切换 ----------
@@ -1807,6 +1807,22 @@ function valueOrUnset(value) {
   return value ? html`<span class="mono">${value}</span>` : html`<span class="faint">未设置</span>`;
 }
 
+function reportActions(forUrl) {
+  const disabled = !forUrl && !app.diagnostics ? raw("disabled") : "";
+  return html`
+    <div class="card report-actions">
+      <div>
+        <strong>${icon("shield")} 反馈问题</strong>
+        <p class="caption muted">${forUrl ? "摘要只含运行环境和各项检查结果，不含网址及错误详情。" : "摘要只含运行环境、开关状态、日志数量和是否有意外退出记录。"}打开 GitHub 时只预填版本和系统信息。</p>
+      </div>
+      <div class="chips">
+        <button class="button" data-action="${forUrl ? "preview-url-summary" : "preview-diagnostics"}" ${disabled}>预览摘要</button>
+        <button class="button accent" data-action="${forUrl ? "copy-url-summary" : "copy-diagnostics"}" ${disabled}>${icon("copy")}复制脱敏摘要</button>
+        <button class="button" data-action="open-url" data-url="${feedbackURL()}">${icon("external")}反馈问题</button>
+      </div>
+    </div>`;
+}
+
 function diagnosticsPage() {
   const diagnostics = app.diagnostics;
   let systemCard = html`<div class="card" style="padding:18px;display:flex;gap:12px;align-items:center"><span class="spinner"></span>正在读取…</div>`;
@@ -1857,16 +1873,7 @@ function diagnosticsPage() {
   });
   return html`
     ${pageHeader("诊断")}
-    <div class="card report-actions">
-      <div>
-        <strong>反馈问题</strong>
-        <p class="caption muted">复制版本、系统、代理状态、配置类型、生效范围和最近的日志事件。已隐去名称、地址和详细参数。</p>
-      </div>
-      <div class="chips">
-        <button class="button accent" data-action="copy-diagnostics" ${diagnostics ? "" : raw("disabled")}>${icon("copy")}复制诊断信息</button>
-        <button class="button" data-action="open-url" data-url="${feedbackURL()}">${icon("external")}反馈问题</button>
-      </div>
-    </div>
+    ${reportActions(false)}
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:4px">
       <button class="button" data-action="refresh-diagnostics">${icon("refresh")}刷新</button>
       <button class="button" data-action="open-proxy-settings">${icon("external")}打开 Windows 代理设置</button>
@@ -1874,7 +1881,7 @@ function diagnosticsPage() {
     </div>
     ${diagnostics && diagnostics.last_crash ? html`
       <div class="section-title">${icon("warning")}最近一次意外退出<span class="caption faint">${diagnostics.last_crash_time}</span></div>
-      <div class="infobar warning" style="margin-bottom:8px">${icon("warning")}<div class="infobar-body">Proxi 在 ${diagnostics.last_crash_time} 出错退出过。复制的诊断信息只会注明曾意外退出，以下原始记录仅供本机查看。</div></div>
+      <div class="infobar warning" style="margin-bottom:8px">${icon("warning")}<div class="infobar-body">Proxi 在 ${diagnostics.last_crash_time} 出错退出过。脱敏摘要只会注明曾意外退出，以下原始记录仅供本机查看。</div></div>
       <div class="card"><pre class="log crash">${diagnostics.last_crash}</pre></div>` : ""}
     <div class="section-title">${icon("monitor")}Windows 系统代理</div>
     ${systemCard}
@@ -2017,7 +2024,7 @@ function aboutPage() {
     <div class="section-title">链接</div>
     <div class="card card-group">
       ${settingCard({ iconName: "link", title: "项目主页", description: "源代码、使用说明", control: html`<button class="button" data-action="open-url" data-url="${repository}">${icon("external")}打开</button>` })}
-      ${settingCard({ iconName: "bell", title: "问题反馈", description: "遇到问题时附上「诊断」页复制的信息会更快解决", control: html`<button class="button" data-action="open-url" data-url="${feedbackURL()}">${icon("external")}打开</button>` })}
+      ${settingCard({ iconName: "bell", title: "问题反馈", description: "打开 GitHub 后可自行粘贴「诊断」页的脱敏摘要", control: html`<button class="button" data-action="open-url" data-url="${feedbackURL()}">${icon("external")}打开</button>` })}
       ${settingCard({ iconName: "layers", title: "版本历史", control: html`<button class="button" data-action="open-url" data-url="${repository}/releases">${icon("external")}打开</button>` })}
     </div>
     <div class="section-title">命令行</div>

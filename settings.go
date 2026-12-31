@@ -38,6 +38,7 @@ var settingsWindowIcon []byte
 // SettingsBackend 是设置界面用到的程序能力，Windows 上由 App 实现，开发和测试时用 devBackend。
 type SettingsBackend interface {
 	State() SettingsState
+	ProfileTestTarget(name string) (profileTestTarget, error)
 	SaveConfig(config *Config) error
 	AppendMacProfiles(profiles []Profile) error
 	TurnOn() error
@@ -607,6 +608,56 @@ const (
 	detectTimeout    = 1500 * time.Millisecond
 )
 
+// 测速只取配置里的地址，不必逐个生成整份设置页状态、查询网卡和内核的分流规则。
+type profileTestTarget struct {
+	id, server, pac, testUrl string
+	generation               int
+}
+
+func (service *subscriptionService) ProfileTestTarget(name string) (profileTestTarget, error) {
+	target := profileTestTarget{testUrl: defaultTestUrl}
+	var err error
+	if runErr := service.onEngine(func() {
+		config := service.engine.Config()
+		if config == nil {
+			if name != "" {
+				err = errNoConfig
+			}
+			return
+		}
+		target.testUrl = config.TestUrl
+		if name == "" {
+			return
+		}
+		profile := config.FindProfile(name)
+		if profile == nil {
+			err = errors.New("找不到要测速的配置，请刷新后再试")
+			return
+		}
+		target.id, target.server, target.pac = profile.Id, profile.Server, profile.Pac
+		if !profile.IsSubscription() {
+			return
+		}
+		// 所有订阅共用同一个本机端口。切换为异步操作，界面已开启也要确认内核已用上这份订阅。
+		status := service.engine.Status()
+		if status.State != statusOn || status.Profile == nil || status.Profile.Id != profile.Id {
+			err = errors.New("请先启用该订阅配置再测速")
+			return
+		}
+		core := service.core
+		core.mutex.Lock()
+		defer core.mutex.Unlock()
+		if !core.ready || core.process == nil || core.done != core.generation || core.doneErr != nil || core.current.Active != profile.Id {
+			err = errors.New("代理内核尚未就绪，请稍后再试")
+			return
+		}
+		target.generation = core.generation
+	}); runErr != nil {
+		return profileTestTarget{}, runErr
+	}
+	return target, err
+}
+
 // handleTest 测试编辑中的地址（server / pac），或按名字测试已保存的配置。
 func (settings *SettingsServer) handleTest(writer http.ResponseWriter, request *http.Request) {
 	var body struct {
@@ -617,15 +668,15 @@ func (settings *SettingsServer) handleTest(writer http.ResponseWriter, request *
 	if !decodeJsonBody(writer, request, &body) {
 		return
 	}
-	state := settings.backend.State()
-	testUrl := defaultTestUrl
-	if state.Config != nil {
-		testUrl = state.Config.TestUrl
-		if profile := state.Config.FindProfile(body.Profile); profile != nil {
-			body.Server, body.Pac = profile.Server, profile.Pac
-		}
+	target, err := settings.backend.ProfileTestTarget(body.Profile)
+	if err != nil {
+		writeError(writer, http.StatusBadRequest, err.Error())
+		return
 	}
-	server, pac := strings.TrimSpace(body.Server), strings.TrimSpace(body.Pac)
+	server, pac := target.server, target.pac
+	if body.Profile == "" {
+		server, pac = strings.TrimSpace(body.Server), strings.TrimSpace(body.Pac)
+	}
 	if server == "" && pac == "" {
 		writeError(writer, http.StatusBadRequest, "没有可测试的地址")
 		return
@@ -636,7 +687,17 @@ func (settings *SettingsServer) handleTest(writer http.ResponseWriter, request *
 			return
 		}
 	}
-	writeJson(writer, http.StatusOK, testProfileConnection(request.Context(), server, pac, testUrl, proxyTestTimeout))
+	result := testProfileConnection(request.Context(), server, pac, target.testUrl, proxyTestTimeout)
+	if request.Context().Err() != nil {
+		return
+	}
+	if body.Profile != "" {
+		if latest, err := settings.backend.ProfileTestTarget(body.Profile); err != nil || latest != target {
+			writeError(writer, http.StatusConflict, "测速期间配置已变化，请重新测速")
+			return
+		}
+	}
+	writeJson(writer, http.StatusOK, result)
 }
 
 func (settings *SettingsServer) handleDetect(writer http.ResponseWriter, request *http.Request) {
