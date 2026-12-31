@@ -280,6 +280,31 @@ def run_mac_flows(page, api):
         {"kind": "pac", "name": "办公脚本", "pacURL": "https://test.invalid/test.pac", "targets": ["system"]},
     ]}
     page.click("[data-action=mac-profiles]")
+    batch = {"format": 2, "profiles": [dict(sample["profiles"][0], name=f"Proxy {i:03d}") for i in range(96)]}
+    page.set_input_files("[data-mac-file]", {"name": "list.json", "mimeType": "application/json", "buffer": json.dumps(batch).encode()})
+    page.wait_for_selector("[data-mac-search]")
+    check(page.locator("[data-mac-index]").count() == 32 and "96" in page.inner_text("[data-mac-action=submit]"), "大批配置只排版一页，选择覆盖全部页")
+    page.click("[data-mac-action=clear]")
+    check(page.is_disabled("[data-mac-action=submit]"), "清空选择后不可提交")
+    page.check("[data-mac-index='1']")
+    page.click("[data-mac-action=next]")
+    page.check("[data-mac-index='33']")
+    page.click("[data-mac-action=previous]")
+    check(page.is_checked("[data-mac-index='1']") and "2" in page.inner_text("[data-mac-action=submit]"), "跨页保留已选配置")
+    search = page.locator("[data-mac-search]")
+    search.fill("proxy 09")
+    check(page.locator("[data-mac-index]").count() == 6 and "另有 2 项" in page.inner_text("[data-mac-count]"), "按名称筛选时说明匹配项之外仍选中的数量")
+    page.click("[data-mac-action=only]")
+    check("6" in page.inner_text("[data-mac-action=submit]") and not page.locator("[data-mac-index]:not(:checked)").count(), "只选搜索结果时移除未匹配的隐藏项")
+    shot(page, "mac_profiles_search")
+    search.fill("unknown.invalid")
+    check(page.is_disabled("[data-mac-action=only]"), "搜索为空时不误清已选项")
+    search.press("Escape")
+    check(search.input_value() == "" and page.locator("[data-mac-index]").count() == 32, "Esc 先清搜索再关闭对话框")
+    search.press("ArrowDown")
+    check(page.locator("[data-mac-index='0']:focus").count() == 1, "从搜索框按下方向键移到第一行")
+    page.click("[data-mac-action=import]")
+    check("6" in page.inner_text("[data-mac-action=submit]"), "重复点击当前传输方向不丢失预览")
     page.set_input_files("[data-mac-file]", {"name": "config.json", "mimeType": "application/json", "buffer": json.dumps(sample).encode()})
     page.wait_for_selector("[data-mac-index]")
     check(page.locator("[data-mac-index]").count() == 2 and "需要登录" in page.inner_text(".dialog"), "互传预览列出可导入项并说明跳过原因")
@@ -338,6 +363,34 @@ def run_mac_flows(page, api):
     shot(page, "monitor")
     page.fill("#monitor-search", "IDLE")
     check(page.locator(".monitor-table tbody tr").count() == 1 and "idle.exe" in page.inner_text(".monitor-table"), "搜索应用名称忽略大小写")
+    page.keyboard.press("Control+f")
+    check(page.evaluate("document.activeElement.id === 'monitor-search' && document.activeElement.selectionEnd === 4"), "快捷键聚焦并全选搜索内容")
+    page.keyboard.press("Escape")
+    check(page.input_value("#monitor-search") == "" and page.locator(".monitor-table tbody tr").count() == 3, "清空搜索后恢复全部应用")
+    stable = page.evaluate("""() => {
+      const field = document.activeElement;
+      const table = document.querySelector("[data-monitor-table]");
+      const observer = new MutationObserver(() => {});
+      observer.observe(table, {subtree:true, childList:true, attributes:true, characterData:true});
+      for (let i=0; i<5; i++) { renderPage({fromPoll:true}); renderMonitorData(); }
+      const unchanged = field === document.activeElement && field.isConnected && observer.takeRecords().length === 0;
+      observer.disconnect();
+      return unchanged;
+    }""")
+    check(stable, "轮询保留空搜索框焦点，相同样本不改动表格")
+    page.focus("[data-monitor-sort=download]")
+    page.keyboard.press("Enter")
+    check(page.input_value("#monitor-sort") == "download" and page.locator("th[aria-sort=descending] button:focus").count() == 1 and "B.exe" in page.inner_text(".monitor-table tbody tr >> nth=0"), "键盘操作表头同步排序和焦点")
+    page.evaluate("""() => {
+      const connections = Array.from({length: 110}, (_, i) => ({id:String(i),process:"App"+i+".exe",upload:1,download:110-i}));
+      monitor.applications = applicationRates({running:true,core_time:1,connections:[]},{running:true,core_time:1001,connections});
+      renderMonitorData();
+    }""")
+    check(page.locator(".monitor-table tbody tr").count() == 50 and "110" in page.inner_text("#monitor-count"), "应用较多时只渲染第一批")
+    page.click("#monitor-more")
+    check(page.locator(".monitor-table tbody tr").count() == 100, "按需显示下一批应用")
+    page.fill("#monitor-search", "App109")
+    check(page.locator(".monitor-table tbody tr").count() == 1 and "App109.exe" in page.inner_text(".monitor-table") and not page.is_visible("#monitor-more"), "搜索包含还未显示的应用")
     page.click("[data-action=monitor-pause]")
     page.click("[data-page=proxies]")
     check(page.evaluate("!monitor.sample && !monitor.request && monitor.applications.length===0"), "离开页面时取消监控请求并释放样本")
