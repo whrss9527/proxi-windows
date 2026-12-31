@@ -155,7 +155,10 @@ function importSubscription(url, name) {
 }
 
 async function refreshState(fromPoll = false) {
+  const previous = app.state;
   const state = await api("GET", "/api/state");
+  // 等待期间若已收到保存、导入等操作返回的新状态，不能再用旧快照覆盖，否则下次保存会丢掉刚才的修改。
+  if (app.state !== previous) return;
   receiveState(state, { fromPoll });
 }
 
