@@ -64,12 +64,14 @@ function receiveState(state, options = {}) {
   const previous = app.state;
   const configChanged = !previous || configJson(state.config) !== configJson(previous.config);
   app.state = state;
-  if (configChanged && previous) {
+  const switched = previous && (previous.status.state !== state.status.state ||
+    previous.status.profile !== state.status.profile || previous.status.node !== state.status.node);
+  if (previous && (configChanged || switched)) {
     // 编辑地址、切换节点、改变测速地址后，旧的延迟和仍在等待的请求都失效。
     const urlChanged = previous.config?.test_url !== state.config?.test_url;
     const profiles = new Map((state.config?.profiles || []).map((p) => [p.id, p]));
     for (const p of previous.config?.profiles || []) {
-      if (urlChanged || configJson(p) !== configJson(profiles.get(p.id))) {
+      if (urlChanged || (switched && p.subscription) || (configChanged && configJson(p) !== configJson(profiles.get(p.id)))) {
         app.latency[p.id]?.controller?.abort();
         delete app.latency[p.id];
       }
@@ -96,10 +98,14 @@ function receiveState(state, options = {}) {
   if (app.page === "system" && previous && app.winhttp && app.winhttp.info && (previous.status.state !== state.status.state || previous.status.profile !== state.status.profile)) {
     refreshWinHttp(true);
   }
-  const stateChanged = !previous || JSON.stringify(previous) !== JSON.stringify(state);
-  if (options.force || stateChanged) {
-    renderPage({ fromPoll: Boolean(options.fromPoll) });
+  // 网速每秒都可能变化。只改网速时保留搜索选区、输入法组合文字、菜单和列表。
+  const pollingProfiles = options.fromPoll && !options.force && app.page === "proxies" && previous && !configChanged;
+  const comparison = pollingProfiles ? { ...previous, speed: state.speed } : previous;
+  if (!options.force && !configChanged && !switched && JSON.stringify(comparison) === JSON.stringify(state)) {
+    if (pollingProfiles && JSON.stringify(previous.speed) !== JSON.stringify(state.speed)) updateProfileSpeed();
+    return;
   }
+  renderPage({ fromPoll: Boolean(options.fromPoll) });
 }
 
 // 程序可以请求页面执行的操作，例如托盘菜单的「检查更新」、命令行的「diagnose 网址」（argument 是 JSON：url、perspective）。
@@ -377,7 +383,7 @@ function isEditing() {
 
 // renderPage 重绘当前页面。定时刷新时如果正在输入，就先不重绘，避免打断输入。
 function renderPage({ fromPoll = false, animate = false } = {}) {
-  if (fromPoll && isEditing()) {
+  if (fromPoll && isEditing() && !document.activeElement.matches(".profile-query")) {
     return;
   }
   const main = document.getElementById("main");
@@ -588,30 +594,6 @@ function setPath(object, path, value) {
 
 function getPath(object, path) {
   return path.split(".").reduce((value, key) => (value == null ? value : value[key]), object);
-}
-
-async function testProfile(profile) {
-  app.latency[profile.id]?.controller?.abort();
-  const controller = new AbortController();
-  app.latency[profile.id] = { running: true, controller };
-  renderPage();
-  let result;
-  try {
-    result = await api("POST", "/api/test", { profile: profile.name }, controller.signal);
-  } catch (error) {
-    result = { ok: false, message: error.message };
-  }
-  if (controller.signal.aborted) return null;
-  app.latency[profile.id] = result;
-  renderPage();
-  return result;
-}
-
-async function testAllProfiles() {
-  const results = await Promise.all(app.config.profiles.map((profile) => testProfile(profile)));
-  if (results.some((result) => !result)) return;
-  const passed = results.filter((result) => result.ok).length;
-  toast(`${passed} 个可用，${results.length - passed} 个失败`, passed === results.length ? "success" : "warning", "测速完成");
 }
 
 // installCore 下载代理内核，下载期间更频繁地同步状态显示进度；onProgress 给对话框重绘用。
@@ -1081,9 +1063,7 @@ async function runDiagnoseAction(action) {
       }
       break;
     case "copy_report":
-      if (await copyText(job.report)) {
-        toast("可以粘贴到问题反馈里，或者发给帮你排查的人", "success", "已复制诊断报告");
-      }
+      if (job.report) previewDiagnosticText(job.report, true);
       break;
   }
 }
@@ -1329,49 +1309,92 @@ async function loadDiagnostics() {
   }
 }
 
+// 反馈链接和两个摘要共用固定格式的环境信息。无效字段不回显。
 function systemVersionLine() {
-  const state = app.state;
-  const system = state.platform === "dev" ? "开发模式" : "Windows";
-  const build = state.windows_build ? ` Build ${state.windows_build}` : "";
-  return `Proxi ${state.version} · ${system}${build} · ${state.architecture}`;
+  const {version, platform, windows_build: build, architecture} = app.state;
+  const release = typeof version === "string" && /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(version) ? version : "版本未知";
+  const system = platform === "windows" ? "Windows" : platform === "dev" ? "开发模式" : "系统未知";
+  const buildText = platform === "windows" && Number.isInteger(build) && build >= 1000 && build <= 999999 ? ` Build ${build}` : "";
+  const archText = ["amd64", "arm64", "386"].includes(architecture) ? ` · ${architecture}` : "";
+  return `Proxi ${release} · ${system}${buildText}${archText}`;
 }
 
+// 用户点「反馈问题」才打开 GitHub。网址只预填环境及固定提示，不附加诊断内容。
 function feedbackURL() {
-  const body = `## 环境\n${systemVersionLine()}\n\n## 遇到的问题\n\n\n## 复现步骤\n\n\n## 预期结果\n\n\n## 诊断信息（可选）\n请从「诊断」页复制，检查后再粘贴。`;
+  const body = `## 环境\n${systemVersionLine()}\n\n## 遇到的问题\n\n\n## 复现步骤\n\n\n## 预期结果\n\n\n## 诊断信息（可选）\n请检查后再粘贴脱敏摘要，不要粘贴完整报告或原始日志。`;
   return `https://github.com/whrss9527/proxi-windows/issues/new?body=${encodeURIComponent(body)}`;
 }
 
-// 仅复制固定的日志事件和时间、级别。原始日志参数、自由文本、崩溃堆栈都可能包含私密信息。
-const diagnosticEvents = new Set([
-  "Proxi 已启动", "Proxi 已退出", "启动失败", "配置加载失败", "配置文件已重新加载", "保存状态失败",
-  "设置服务已启动", "设置服务退出", "开启代理", "关闭代理", "修改代理设置失败", "清除上一个配置的设置失败",
-  "代理服务器连不上", "按网络自动切换", "代理内核出错", "代理内核已启动", "代理内核已停止", "代理内核意外退出",
-  "代理内核没能及时加载分流规则", "局域网共享出错", "TUN 模式没有开启", "自动检查更新失败", "检查更新失败",
-  "下载更新失败", "下载订阅失败", "订阅已更新", "下载规则集失败", "检测本机代理", "设置页操作失败", "同步失败",
-]);
-
+// 只输出固定状态和计数。日志的时间、消息及参数都视为不可信文本。
 function diagnosticsText() {
-  const { status, core } = app.state;
-  const profiles = app.config?.profiles || [];
-  const index = profiles.findIndex((p) => p.name === status.profile);
-  const state = { on: "已开启", off: "已关闭", external: "其他程序已设置系统代理" }[status.state] || "未知";
-  const events = [];
-  for (const line of (app.log || "").split("\n").slice(-200)) {
-    const match = /^time=([\dT:+.Z-]+) level=(INFO|WARN|ERROR) msg=(?:"([^"]+)"|([^ ]+))(?: |$)/.exec(line);
-    if (!match) continue;
-    const name = match[3] || match[4];
-    events.push(`${match[1]} ${match[2]} ${diagnosticEvents.has(name) ? name : "其他事件"}`);
+  const state = app.state.status?.state;
+  const status = state === "on" ? "已开启" : state === "off" ? "已关闭" : state === "external" ? "由其他程序设置" : "未知";
+  // 仅给命令行开启代理时，Proxi 已开启，系统代理仍然可能关闭。
+  const system = app.diagnostics?.system_error ? null : app.diagnostics?.system;
+  const switchText = value => value === true ? "开" : value === false ? "关" : "未知";
+  const counts = {INFO: 0, WARN: 0, ERROR: 0};
+  for (const line of (app.log || "").trimEnd().split("\n").slice(-200)) {
+    const match = /^time=\S+ level=(INFO|WARN|ERROR) msg=/.exec(line);
+    if (match) counts[match[1]]++;
   }
   return [
     systemVersionLine(),
-    `状态：${state}${index >= 0 ? `（配置 ${index + 1}）` : ""}${status.health === "down" ? " · 连接异常" : ""}`,
-    `系统代理：${app.diagnostics.system.proxy_enabled ? "开启" : "关闭"} · PAC：${app.diagnostics.system.pac_enabled ? "开启" : "关闭"}`,
-    `内核：${core.running ? "运行中" : core.installed ? "已停止" : "未安装"} · 自动切换：${app.config?.auto_switch.enabled ? "开启" : "关闭"}`,
-    `配置（${profiles.length} 个）`,
-    ...profiles.map((p, i) => `${i + 1}. ${kindLabels[profileKind(p)]} · ${targetsText(p)}`),
-    ...(app.diagnostics.last_crash ? ["近期有意外退出记录"] : []),
-    "", "最近日志（已隐去详细参数）", ...events,
+    `Proxi 状态：${status} · 系统代理：${switchText(system?.proxy_enabled)} · PAC：${switchText(system?.pac_enabled)}`,
+    `最近日志（最多 200 行）：信息 ${counts.INFO} · 警告 ${counts.WARN} · 错误 ${counts.ERROR}`,
+    ...(app.diagnostics?.last_crash ? ["有意外退出记录"] : []),
   ].join("\n");
+}
+
+// 网址诊断的标题、错误、结论和报告都可能包含网址、节点或本机信息。摘要不读这些字段。
+const diagnosticChecks = new Map([
+  ["status", "连接状态"], ["dns", "域名解析"], ["direct", "直接访问"],
+  ["proxied", "经代理访问"], ["node", "节点检查"], ["device", "设备连接"],
+]);
+const diagnosticResults = new Map([
+  ["pass", "通过"], ["warn", "需要注意"], ["fail", "失败"], ["skipped", "已跳过"],
+]);
+
+function diagnoseSummary(job) {
+  const lines = ["Proxi 网址诊断（脱敏摘要）", systemVersionLine()];
+  const results = new Map(job.rows.map(row => [row.id, row.outcome]));
+  for (const [id, label] of diagnosticChecks) {
+    const result = diagnosticResults.get(results.get(id));
+    if (result) lines.push(`${label}：${result}`);
+  }
+  return lines.join("\n");
+}
+
+async function copyDiagnosticText(text, detailed = false) {
+  if (!await copyText(text)) {
+    toast("请在预览中选中文字后手动复制", "warning", "复制失败");
+    return false;
+  }
+  if (detailed) toast("含网址等私密信息，仅供本机排查，请勿粘贴到公开反馈", "warning", "已复制完整报告");
+  else toast("请检查后再粘贴到问题反馈里", "success", "已复制脱敏摘要");
+  return true;
+}
+
+// 预览固定在打开时的内容。完整报告必须在看过提示后另行选择复制。
+function previewDiagnosticText(text, detailed = false) {
+  openDialog({
+    render: () => html`
+      <div class="dialog-body">
+        <h2 class="dialog-title">${detailed ? "完整报告 · 仅供本机排查" : "脱敏摘要"}</h2>
+        ${detailed ? html`<p class="infobar warning">含网址、代理地址、节点名称或错误详情。剪贴板可能同步到其他设备，请勿公开分享。</p>`
+          : html`<p class="muted">以下是将要复制的全部内容。反馈页面只预填版本和系统信息，是否粘贴由你决定。</p>`}
+        <pre class="diagnostic-preview" tabindex="0">${text}</pre>
+      </div>
+      <div class="dialog-footer">
+        <button class="button ${detailed ? "" : "accent"}" data-copy-preview>${icon("copy")}${detailed ? "复制完整报告（含网址）" : "复制脱敏摘要"}</button>
+        <button class="button" data-close-preview ${detailed ? raw("autofocus") : ""}>关闭</button>
+      </div>`,
+    onMount: dialog => {
+      dialog.element.querySelector("[data-close-preview]").onclick = () => dialog.close();
+      dialog.element.querySelector("[data-copy-preview]").onclick = async () => {
+        if (await copyDiagnosticText(text, detailed)) dialog.close();
+      };
+    },
+  });
 }
 
 function profileById(id) {
@@ -1380,7 +1403,7 @@ function profileById(id) {
 
 function moveItem(list, index, offset) {
   const target = index + offset;
-  if (target < 0 || target >= list.length) {
+  if (index < 0 || index >= list.length || target < 0 || target >= list.length) {
     return;
   }
   const [item] = list.splice(index, 1);
@@ -1403,8 +1426,8 @@ function openProfileMenu(anchor, profile) {
     { label: "测速", icon: "gauge", action: () => testProfile(profile) },
     { label: "复制一份", icon: "copy", action: () => openProfileEditor({ ...profile, id: "", name: `${profile.name} 副本`, color: nextColor() }) },
     { separator: true },
-    { label: "上移", icon: "up", disabled: index === 0, action: () => saveConfig((config) => moveItem(config.profiles, index, -1)) },
-    { label: "下移", icon: "down", disabled: index === app.config.profiles.length - 1, action: () => saveConfig((config) => moveItem(config.profiles, index, 1)) },
+    { label: "上移", icon: "up", disabled: index === 0, action: () => saveConfig((config) => moveItem(config.profiles, config.profiles.findIndex(p => p.id === profile.id), -1)) },
+    { label: "下移", icon: "down", disabled: index === app.config.profiles.length - 1, action: () => saveConfig((config) => moveItem(config.profiles, config.profiles.findIndex(p => p.id === profile.id), 1)) },
     { separator: true },
     { label: "删除", icon: "trash", danger: true, action: () => deleteProfile(profile, active) },
   ]);
@@ -1581,6 +1604,9 @@ const actions = {
     }
   },
   "test-all": () => testAllProfiles(),
+  "profile-page": element => refreshProfileList(profileView.page + Number(element.dataset.step), ""),
+  "profile-current": () => clearProfileQuery(true),
+  "profile-clear": () => clearProfileQuery(),
   "terminal-menu": (element) => openMenu(element, (app.state.status.terminal || []).map((command) => ({
     label: command.label,
     icon: "copy",
@@ -1766,11 +1792,10 @@ const actions = {
     loadDiagnostics();
   },
   "refresh-log": () => loadDiagnostics(),
-  "copy-diagnostics": async () => {
-    if (await copyText(diagnosticsText())) {
-      toast("已隐去名称、地址和日志参数，请检查后再粘贴", "success", "已复制诊断信息");
-    }
-  },
+  "copy-diagnostics": () => copyDiagnosticText(diagnosticsText()),
+  "preview-diagnostics": () => previewDiagnosticText(diagnosticsText()),
+  "copy-url-summary": () => copyDiagnosticText(diagnoseSummary(app.diagnoseJob)),
+  "preview-url-summary": () => previewDiagnosticText(diagnoseSummary(app.diagnoseJob)),
   "clear-all": async () => {
     const confirmed = await confirmDialog({
       title: "清除所有代理设置？",

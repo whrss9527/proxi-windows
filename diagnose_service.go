@@ -176,7 +176,8 @@ func (service *subscriptionService) runDiagnose(ctx context.Context, serial int,
 		job.Subscription = facts.Subscription
 		job.Report = diagnoseReport(*job)
 	})
-	slog.Info("网址诊断", "url", target.String(), "perspective", perspective, "verdict", verdict.Headline)
+	// 目标网址可能带有凭据，结论也可能包含本机代理信息。
+	slog.Info("网址诊断完成", "perspective", perspective)
 }
 
 // collectDiagnose 把链路走一遍，逐项记下结果，返回给结论用的事实。

@@ -367,7 +367,7 @@ type DiagnoseFacts struct {
 
 // DiagnoseAction 是结论里可以直接点的操作。Kind：turn_on 开启订阅配置（Profile 是名字）、pin_to_proxy 让 Host 走节点、
 // auto_select 自动选择节点、test_nodes 全部测速、open_nodes 查看节点、open_share 去共享页、open_proxies 去代理页、
-// flush_dns 清除这台电脑的 DNS 缓存、copy_report 复制诊断报告。
+// flush_dns 清除这台电脑的 DNS 缓存、copy_report 预览完整报告。
 type DiagnoseAction struct {
 	Kind    string `json:"kind"`
 	Label   string `json:"label"`
@@ -383,7 +383,7 @@ type DiagnoseVerdict struct {
 }
 
 var (
-	copyReportAction = DiagnoseAction{Kind: "copy_report", Label: "复制诊断报告"}
+	copyReportAction = DiagnoseAction{Kind: "copy_report", Label: "查看完整报告（含网址）"}
 	flushDnsAction   = DiagnoseAction{Kind: "flush_dns", Label: "清除 DNS 缓存"}
 )
 
@@ -509,7 +509,7 @@ type DiagnoseJob struct {
 	Report       string `json:"report,omitempty"`
 }
 
-// diagnoseReport 是可以复制给别人看的文字报告。
+// diagnoseReport 供本机排查，含网址、节点和错误详情，不能用于生成反馈摘要。
 func diagnoseReport(job DiagnoseJob) string {
 	view := map[string]string{diagnosePc: "这台电脑", diagnoseDevice: "局域网设备"}[job.Perspective]
 	lines := []string{"Proxi 网址诊断：" + job.Url + "（" + view + "，版本 " + appVersion + "）"}

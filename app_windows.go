@@ -163,7 +163,7 @@ func (app *App) run(autostarted bool, settingsPage string) error {
 		app.notify(Notice{Level: noticeInfo, Title: "Proxi 已在托盘运行", Text: "单击托盘图标打开设置，右键打开菜单", Icon: iconStateOff})
 	}
 	if app.crashedLastTime {
-		app.notify(Notice{Level: noticeWarning, Title: "Proxi 上次意外退出了", Text: "详细信息已记录，点这里查看；反馈问题时附上会更快解决", Page: "diagnostics"})
+		app.notify(Notice{Level: noticeWarning, Title: "Proxi 上次意外退出了", Text: "点击查看本机记录。反馈时可复制脱敏摘要，请勿公开原始记录。", Page: "diagnostics"})
 	}
 	if previous := app.engine.RecordVersion(appVersion); previous != "" {
 		app.notify(Notice{Level: noticeInfo, Title: "Proxi 已更新到 " + appVersion, Text: "原来的版本是 " + previous + "，设置和代理配置都已保留", Icon: iconStateOn, Color: profilePalette[1], Page: "about", Tag: noticeTagUpdate})

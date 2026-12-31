@@ -409,6 +409,170 @@ def run_mac_flows(page, api):
     page.keyboard.press("Escape")
 
 
+def check_diagnostic_privacy(page, feedback):
+    """恶意配置、日志、原始错误和未知枚举都不能进入可分享摘要或反馈链接。"""
+    sample = page.evaluate(r"""() => {
+      const {state, config, log, diagnostics} = app;
+      const secret = "alice-设备-private.local-203.0.113.8-C:\\Users\\alice-https://user:token@private.local/feed?key=abc";
+      try {
+        app.state = {...state, platform:"windows", architecture:"arm64", windows_build:26100, version:"2.8.1",
+          status:{state:"on", node:secret, profile:secret, health_message:secret}};
+        app.config = {profiles:[{name:secret, server:secret, subscription:secret, apply_to:[secret]}]};
+        app.diagnostics = {system:{server:secret}, system_error:secret, last_crash:secret, connections:[secret]};
+        app.log = "time=0 level=ERROR msg=discard\n" + ("time=203.0.113.8 level=INFO msg=代理内核已启动 node=" + secret + "\n").repeat(198)
+          + "time=0 level=ERROR msg=" + secret + "\ntime=0 level=WARN msg=" + secret + "\n";
+        const summary = diagnosticsText();
+        app.diagnostics = {system:{proxy_enabled:false, pac_enabled:false}};
+        const terminal = diagnosticsText();
+        const website = diagnoseSummary({url:secret, report:secret, subscription:secret, verdict:{headline:secret}, rows:[
+          {id:"direct", outcome:"fail", title:secret, summary:secret, detail:secret},
+          {id:"dns", outcome:"pass", title:secret}, {id:"status", outcome:secret}, {id:secret, outcome:"warn"},
+        ]});
+        const issue = new URL(feedbackURL()).searchParams.get("body");
+        Object.assign(app.state, {version:"2.8.1&" + secret, windows_build:secret, architecture:secret});
+        return {summary, terminal, website, issue, invalid:systemVersionLine(), invalidURL:new URL(feedbackURL()).searchParams.get("body")};
+      } finally {
+        Object.assign(app, {state, config, log, diagnostics});
+      }
+    }""")
+    version = "Proxi 2.8.1 · Windows Build 26100 · arm64"
+    check(sample["summary"] == version + "\nProxi 状态：已开启 · 系统代理：未知 · PAC：未知\n最近日志（最多 200 行）：信息 198 · 警告 1 · 错误 1\n有意外退出记录", "诊断只保留环境、固定状态和最近 200 行的级别计数")
+    check("Proxi 状态：已开启 · 系统代理：关 · PAC：关" in sample["terminal"], "仅命令行开启时仍按实际状态显示系统开关")
+    check(sample["website"] == "Proxi 网址诊断（脱敏摘要）\n" + version + "\n域名解析：通过\n直接访问：失败", "网址摘要只用已知检查项和结果，忽略自由文本")
+    check(sample["invalid"] == "Proxi 版本未知 · Windows" and version in sample["issue"] and sample["issue"].replace(version, sample["invalid"]) == sample["invalidURL"] and all(s not in sample["issue"] for s in ("alice", "203.0.113.8", "最近日志", "直接访问", "系统代理")), "反馈链接只允许有效的版本、系统和架构")
+    opened = []
+    def capture(route):
+        opened.append(route.request.post_data_json)
+        route.fulfill(json={})
+    page.route("**/api/open-url", capture)
+    try:
+        page.evaluate("navigator.clipboard.writeText('未复制')")
+        page.click("[data-action=preview-diagnostics]")
+        preview = page.text_content(".diagnostic-preview")
+        check(page.evaluate("navigator.clipboard.readText()") == "未复制" and not opened, "预览不会写剪贴板或启动反馈")
+        page.click("[data-copy-preview]")
+        page.wait_for_selector(".diagnostic-preview", state="detached")
+        check(page.evaluate("navigator.clipboard.readText()") == preview and not opened, "只复制预览的摘要，不自动发送")
+        page.click(".report-actions [data-action=open-url]")
+        check(wait_until(lambda: bool(opened) or page.wait_for_timeout(20)) and opened == [{"url": feedback}], "点击反馈后只请求打开版本预填链接")
+    finally:
+        page.unroute("**/api/open-url")
+
+
+def check_url_summary(page, info):
+    page.click("[data-action=preview-url-summary]")
+    summary = page.text_content(".diagnostic-preview")
+    check("直接访问" in summary and "经代理访问：通过" in summary and all(secret not in summary for secret in (info["test_url"], info["http_proxy"], "本机代理", "127.0.0.1")), "网址诊断摘要不含网址、地址、原始错误或配置名")
+    page.keyboard.press("Escape")
+    page.click("[data-action=copy-url-summary]")
+    check(wait_until(lambda: page.evaluate("navigator.clipboard.readText()") == summary), "复制网址摘要与预览一致")
+    button = page.locator("[data-action=diagnose-action][data-kind=copy_report]")
+    check(button.inner_text() == "查看完整报告（含网址）", "完整报告按钮提前说明含网址")
+    button.click()
+    check(info["test_url"] in page.text_content(".diagnostic-preview") and "请勿公开分享" in page.inner_text(".dialog") and page.locator("[data-close-preview]:focus").count() == 1, "完整报告明确提示隐私风险并默认聚焦关闭")
+    page.keyboard.press("Escape")
+    check(page.evaluate("navigator.clipboard.readText()") == summary, "取消完整报告不会覆盖已复制的摘要")
+
+
+def run_profile_flows(page):
+    """模拟大量配置，拦截测速请求，检查原始序号、取消和刷新时的焦点。"""
+    profiles = [{"id": f"item-{i}", "name": f"线路 {i:03}", "server": f"127.0.0.1:{8000 + i}",
+                 "color": "#0a63c4", "apply_to": ["git"] if i % 2 else ["system"]} for i in range(101)]
+    profiles[-1]["subscription"] = "https://private.invalid/token-private"
+    profiles[-1]["node"] = "日本 01"
+    pending = []
+    page.route("**/api/test", lambda route: pending.append(route))
+    try:
+        page.evaluate("""items => {
+            clearTimeout(pollTimer);
+            app.config.profiles = items;
+            app.config.profile_hotkeys = "Alt+Ctrl";
+            app.state.status = {...app.state.status, state: "on", profile: "线路 099", applied: ["git"]};
+            goto("proxies");
+        }""", profiles)
+        field = ".profile-query"
+        page.wait_for_selector(field)
+        check(page.locator(".profile").count() == 24, "长配置列表只绘制第一页")
+        page.click("[data-action=profile-current]")
+        check(page.locator(".profile.active button:focus").count() == 1, "可定位到末页正在使用的配置")
+        page.keyboard.press("Control+f")
+        check(page.locator(field + ":focus").count() == 1, "Ctrl+F 聚焦配置搜索框")
+        page.fill(field, "token-private")
+        check(not page.locator(".profile").count() and page.is_disabled("[data-action=test-all]"), "搜索不匹配订阅密钥，无结果不能误测速")
+        page.fill(field, "日本")
+        check(page.locator(".profile").get_attribute("data-profile-id") == "item-100", "按订阅节点名搜索所有页")
+        page.click("[data-action=test-all]")
+        check(page.evaluate("!profileBatch && !app.latency['item-100']") and not pending, "不把当前代理的测速结果记给未启用的订阅")
+        page.fill(field, "GIT 8007")
+        check(page.locator(".profile").get_attribute("data-profile-id") == "item-7" and
+              page.inner_text(".profile kbd") == "Alt+Ctrl+8", "可组合搜索地址和生效范围，快捷键仍按原序号显示")
+        page.keyboard.press("ArrowDown")
+        check(page.locator(".profile [data-action=use]:focus").count() == 1, "按向下键进入首个匹配项，不自动切换配置")
+        page.keyboard.press("Escape")
+        check(not page.input_value(field) and page.locator(".profile").count() == 24, "按 Esc 清空搜索并回到第一页")
+        page.keyboard.press("PageDown")
+        check(page.locator(".profile").first.get_attribute("data-profile-id") == "item-24", "PageDown 可切换配置列表页")
+        page.fill(field, "git")
+        page.click("[data-action=test-all]")
+        page.focus(field)
+        page.evaluate("window.savedQuery = document.activeElement")
+        check(wait_until(lambda: len(pending) >= 6 or page.wait_for_timeout(20)) and
+              page.evaluate("Object.values(app.latency).filter(v => v.running).length === 6"), "首批启动六项测速")
+        check(len(pending) == 6 and all(int(r.request.post_data_json["profile"].split()[-1]) % 2 for r in pending), "只测速搜索匹配项，同时最多六个请求")
+        pending[0].fulfill(json={"ok": True, "millis": 23})
+        page.wait_for_selector(".profile .latency .badge.success")
+        check(page.evaluate("document.activeElement === window.savedQuery") and page.input_value(field) == "git", "测速返回时不打断输入或重建搜索框")
+        page.click("[data-action=test-all]")
+        for route in pending[1:]:
+            route.fulfill(json={"ok": True, "millis": 42})
+        page.wait_for_timeout(80)
+        check(page.evaluate("!profileBatch && !Object.values(app.latency).some(v => v.running)") and len(pending) <= 7,
+              "取消测速会终止在途请求并停止排队")
+        check(page.locator(".profile .latency .badge.success").count() == 1, "取消后保留已完成的结果")
+        check(page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "紧凑窗口的配置页无需横向滚动")
+        page.evaluate("delete window.savedQuery")
+        # 用十个任务占满六个并发位置，等待中修改后四项，确保旧队列不会对新地址发起测速。
+        pending.clear()
+        page.fill(field, "线路 00")
+        page.click("[data-action=test-all]")
+        check(wait_until(lambda: len(pending) >= 6 or page.wait_for_timeout(20)), "可在取消后重新开始测速")
+        page.evaluate("""() => {
+            app.config = clone(app.config);
+            for (const p of app.config.profiles.slice(6, 10)) p.server = "127.0.0.1:5555";
+        }""")
+        for route in pending[:6]:
+            route.fulfill(json={"ok": True, "millis": 12})
+        check(wait_until(lambda: page.evaluate("!profileBatch")) and len(pending) == 6, "配置地址变更时跳过队列中的旧任务")
+        page.focus(field)
+        page.evaluate("""() => {
+            const query = document.activeElement;
+            query.setSelectionRange(1, 3);
+            window.savedQuery = query;
+            app.state.config = clone(app.config);
+            receiveState({...app.state, speed: {mode:"core", ready:true, upload:256, download:512}}, {fromPoll:true});
+        }""")
+        check(page.evaluate("document.activeElement === window.savedQuery") and "512" in page.inner_text(".hero-speed"),
+              "实时网速刷新保留搜索框和输入焦点")
+        page.evaluate("""() => {
+            const state = clone(app.state);
+            state.config.profiles.shift();
+            receiveState(state, {fromPoll:true});
+            delete window.savedQuery;
+        }""")
+        check(not page.locator('[data-profile-id="item-0"]').count() and
+              page.evaluate("document.activeElement.selectionStart === 1 && document.activeElement.selectionEnd === 3"),
+              "搜索时同步外部配置变化并保留选区")
+        check(page.evaluate("""() => {
+            const active = {...app.state.status, profile:"线路 100", node:"日本 01"};
+            receiveState({...app.state, status:active}, {fromPoll:true});
+            app.latency["item-100"] = {ok:true, millis:38};
+            receiveState({...app.state, status:{...active, node:"日本 02"}}, {fromPoll:true});
+            return !app.latency["item-100"] && app.latency["item-1"]?.millis === 12;
+        }"""), "订阅自动切换节点后只清除订阅的旧延迟")
+    finally:
+        page.unroute("**/api/test")
+
+
 def run_connection_flows(page):
     """连接页用固定的两份快照模拟刷新和断开，不依赖内核或公网出口查询。"""
     records = [{"id": f"id-{i}", "host": f"app-{i}.example", "process": f"test{i}.exe", "port": "443",
@@ -598,6 +762,7 @@ def run_experience_flows(page):
             check(not page.evaluate("document.documentElement.scrollWidth > innerWidth"), f"紧凑窗口的 {name} 页面无需横向滚动")
         run_connection_flows(page)
         run_node_flows(page)
+        run_profile_flows(page)
     finally:
         page.unroute("**/api/on")
         page.unroute("**/api/config")
@@ -957,6 +1122,7 @@ def run_flows(page, api, info, config_path):
     feedback = page.get_attribute(".report-actions [data-action=open-url]", "data-url")
     check("/issues/new?body=" in feedback and state["version"] in feedback and info["http_proxy"] not in feedback, "反馈问题只预填版本与系统")
     shot(page, "diagnostic_report")
+    check_diagnostic_privacy(page, feedback)
     page.click("[data-action=clear-all]")
     page.click(".dialog [data-dialog-result=yes]")
     check(wait_until(lambda: not api.call("GET", "/api/dev/system")["system"]["proxy_enabled"]), "清除所有代理设置")
@@ -1524,7 +1690,11 @@ def run_flows(page, api, info, config_path):
     page.mouse.move(0, 0)
     page.evaluate("document.getElementById('toasts').replaceChildren()")
     shot(page, "13_diagnose")
+    check_url_summary(page, info)
     page.click("[data-action=diagnose-action][data-kind=copy_report]")
+    page.click("[data-copy-preview]")
+    page.wait_for_selector(".diagnostic-preview", state="detached")
+    check(page.evaluate("navigator.clipboard.readText()") == page.evaluate("app.diagnoseJob.report"), "只有再次明确选择复制才会写入完整报告")
     check(wait_until(lambda: "Proxi 网址诊断" in page.evaluate("navigator.clipboard.readText()")), "复制诊断报告")
     serial = page.evaluate("app.diagnoseJob.serial")
     page.click("[data-action=diagnose-action][data-kind=flush_dns]")
