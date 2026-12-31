@@ -246,7 +246,7 @@ func organizeTrayMenu(source []MenuItem) []MenuItem {
 		case item.Id == menuTun || item.Id == menuShare || item.Id == menuShareCopy || item.Id == menuAutoSwitch:
 			item.Icon = "network"
 			network = append(network, item)
-		case item.Id == menuFloating:
+		case item.Id == menuFloating || item.Id == menuMonitor:
 			item.Icon = "speed"
 			tools = append(tools, item)
 		case item.Id == menuSettings:

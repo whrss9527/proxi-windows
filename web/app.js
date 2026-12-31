@@ -64,6 +64,20 @@ function receiveState(state, options = {}) {
   const previous = app.state;
   const configChanged = !previous || configJson(state.config) !== configJson(previous.config);
   app.state = state;
+  if (configChanged && previous) {
+    // 编辑地址、切换节点、改变测速地址后，旧的延迟和仍在等待的请求都失效。
+    const urlChanged = previous.config?.test_url !== state.config?.test_url;
+    const profiles = new Map((state.config?.profiles || []).map((p) => [p.id, p]));
+    for (const p of previous.config?.profiles || []) {
+      if (urlChanged || configJson(p) !== configJson(profiles.get(p.id))) {
+        app.latency[p.id]?.controller?.abort();
+        delete app.latency[p.id];
+      }
+    }
+    if (urlChanged) {
+      for (const dialog of openDialogs) dialog.resetConnectionTest?.();
+    }
+  }
   if (configChanged && !app.saving) {
     app.config = clone(state.config);
   }
@@ -151,6 +165,7 @@ function schedulePoll() {
     if (!document.hidden) {
       try {
         await refreshState(true);
+        if (app.page === "monitor") await refreshMonitor();
         if (app.page === "share") {
           await refreshShareActivity(true);
         }
@@ -462,9 +477,11 @@ function goto(pageId) {
     return;
   }
   cancelHotkeyRecording();
+  if (app.page === "monitor" && pageId !== "monitor") stopMonitor(true);
   app.page = pageId;
   renderNav();
   renderPage({ animate: true });
+  if (pageId === "monitor") refreshMonitor();
   if (pageId === "diagnostics") {
     loadDiagnostics();
   }
@@ -609,20 +626,25 @@ function getPath(object, path) {
 }
 
 async function testProfile(profile) {
-  app.latency[profile.id] = { running: true };
+  app.latency[profile.id]?.controller?.abort();
+  const controller = new AbortController();
+  app.latency[profile.id] = { running: true, controller };
   renderPage();
+  let result;
   try {
-    const result = await api("POST", "/api/test", { profile: profile.name });
-    app.latency[profile.id] = result;
+    result = await api("POST", "/api/test", { profile: profile.name }, controller.signal);
   } catch (error) {
-    app.latency[profile.id] = { ok: false, message: error.message };
+    result = { ok: false, message: error.message };
   }
+  if (controller.signal.aborted) return null;
+  app.latency[profile.id] = result;
   renderPage();
-  return app.latency[profile.id];
+  return result;
 }
 
 async function testAllProfiles() {
   const results = await Promise.all(app.config.profiles.map((profile) => testProfile(profile)));
+  if (results.some((result) => !result)) return;
   const passed = results.filter((result) => result.ok).length;
   toast(`${passed} 个可用，${results.length - passed} 个失败`, passed === results.length ? "success" : "warning", "测速完成");
 }
@@ -1342,26 +1364,49 @@ async function loadDiagnostics() {
   }
 }
 
-function diagnosticsText() {
-  const diagnostics = app.diagnostics;
+function systemVersionLine() {
   const state = app.state;
-  const lines = [
-    `Proxi ${state.version}（${state.platform}）`,
-    `状态：${state.status.state}${state.status.profile ? ` · ${state.status.profile}` : ""}${state.status.health ? ` · 健康：${state.status.health}` : ""}`,
-    `系统代理：${JSON.stringify(diagnostics.system)}（${diagnostics.system_source}）`,
-    `连接：${diagnostics.connections.join("、")}；组策略统一设置：${diagnostics.machine_policy ? "是" : "否"}`,
-    `环境变量：${JSON.stringify(diagnostics.env)}`,
-    `git：${diagnostics.git.available ? `http.proxy=${diagnostics.git.http_proxy || "-"} https.proxy=${diagnostics.git.https_proxy || "-"}` : "未安装"}`,
-    `npm：${JSON.stringify(diagnostics.npm)}`,
-    `网络：${state.auto_switch.network}；自动切换：${app.config && app.config.auto_switch.enabled ? "开" : "关"}`,
-    "",
-    "最近日志：",
-    (app.log || "").split("\n").slice(-40).join("\n"),
-  ];
-  if (diagnostics.last_crash) {
-    lines.push("", `最近一次意外退出（${diagnostics.last_crash_time}）：`, diagnostics.last_crash.split("\n").slice(0, 60).join("\n"));
+  const system = state.platform === "dev" ? "开发模式" : "Windows";
+  const build = state.windows_build ? ` Build ${state.windows_build}` : "";
+  return `Proxi ${state.version} · ${system}${build} · ${state.architecture}`;
+}
+
+function feedbackURL() {
+  const body = `## 环境\n${systemVersionLine()}\n\n## 遇到的问题\n\n\n## 复现步骤\n\n\n## 预期结果\n\n\n## 诊断信息（可选）\n请从「诊断」页复制，检查后再粘贴。`;
+  return `https://github.com/whrss9527/proxi-windows/issues/new?body=${encodeURIComponent(body)}`;
+}
+
+// 仅复制固定的日志事件和时间、级别。原始日志参数、自由文本、崩溃堆栈都可能包含私密信息。
+const diagnosticEvents = new Set([
+  "Proxi 已启动", "Proxi 已退出", "启动失败", "配置加载失败", "配置文件已重新加载", "保存状态失败",
+  "设置服务已启动", "设置服务退出", "开启代理", "关闭代理", "修改代理设置失败", "清除上一个配置的设置失败",
+  "代理服务器连不上", "按网络自动切换", "代理内核出错", "代理内核已启动", "代理内核已停止", "代理内核意外退出",
+  "代理内核没能及时加载分流规则", "局域网共享出错", "TUN 模式没有开启", "自动检查更新失败", "检查更新失败",
+  "下载更新失败", "下载订阅失败", "订阅已更新", "下载规则集失败", "检测本机代理", "设置页操作失败", "同步失败",
+]);
+
+function diagnosticsText() {
+  const { status, core } = app.state;
+  const profiles = app.config?.profiles || [];
+  const index = profiles.findIndex((p) => p.name === status.profile);
+  const state = { on: "已开启", off: "已关闭", external: "其他程序已设置系统代理" }[status.state] || "未知";
+  const events = [];
+  for (const line of (app.log || "").split("\n").slice(-200)) {
+    const match = /^time=([\dT:+.Z-]+) level=(INFO|WARN|ERROR) msg=(?:"([^"]+)"|([^ ]+))(?: |$)/.exec(line);
+    if (!match) continue;
+    const name = match[3] || match[4];
+    events.push(`${match[1]} ${match[2]} ${diagnosticEvents.has(name) ? name : "其他事件"}`);
   }
-  return lines.join("\n");
+  return [
+    systemVersionLine(),
+    `状态：${state}${index >= 0 ? `（配置 ${index + 1}）` : ""}${status.health === "down" ? " · 连接异常" : ""}`,
+    `系统代理：${app.diagnostics.system.proxy_enabled ? "开启" : "关闭"} · PAC：${app.diagnostics.system.pac_enabled ? "开启" : "关闭"}`,
+    `内核：${core.running ? "运行中" : core.installed ? "已停止" : "未安装"} · 自动切换：${app.config?.auto_switch.enabled ? "开启" : "关闭"}`,
+    `配置（${profiles.length} 个）`,
+    ...profiles.map((p, i) => `${i + 1}. ${kindLabels[profileKind(p)]} · ${targetsText(p)}`),
+    ...(app.diagnostics.last_crash ? ["近期有意外退出记录"] : []),
+    "", "最近日志（已隐去详细参数）", ...events,
+  ].join("\n");
 }
 
 function profileById(id) {
@@ -1550,6 +1595,13 @@ const actions = {
     openProfileEditor({ ...external, name });
   },
   detect: () => openDetectDialog(),
+  "mac-profiles": () => openMacProfiles(),
+  "monitor-pause": () => {
+    monitor.paused = !monitor.paused;
+    if (monitor.paused) stopMonitor();
+    else refreshMonitor();
+    renderPage();
+  },
   edit: (element) => {
     const profile = profileById(element.dataset.id);
     if (profile) {
@@ -1635,6 +1687,10 @@ const actions = {
   "rule-down": (element) => saveConfig((config) => moveItem(config.auto_switch.rules, Number(element.dataset.index), 1)),
   "rule-delete": (element) => saveConfig((config) => config.auto_switch.rules.splice(Number(element.dataset.index), 1), "已删除规则"),
   "add-custom-rule": () => submitCustomRule(),
+  "dns-servers": () => openDnsEditor("servers"),
+  "dns-add": () => openDnsEditor("policy"),
+  "dns-edit": (element) => openDnsEditor("policy", app.config.dns.policies[Number(element.dataset.index)]),
+  "dns-delete": (element) => saveConfig((config) => config.dns.policies.splice(Number(element.dataset.index), 1), "已删除 DNS 映射"),
   "add-rule-set": () => submitRuleSet(),
   "exit-check": (element) => checkExit(element.dataset.kind),
   "traffic-reset": async () => {
@@ -1751,7 +1807,7 @@ const actions = {
   "refresh-log": () => loadDiagnostics(),
   "copy-diagnostics": async () => {
     if (await copyText(diagnosticsText())) {
-      toast("可以粘贴到问题反馈里", "success", "已复制诊断信息");
+      toast("已隐去名称、地址和日志参数，请检查后再粘贴", "success", "已复制诊断信息");
     }
   },
   "clear-all": async () => {
@@ -2006,6 +2062,10 @@ window.addEventListener("hashchange", () => {
 });
 
 document.addEventListener("visibilitychange", () => {
+  if (app.page === "monitor") {
+    if (document.hidden) stopMonitor();
+    else refreshMonitor();
+  }
   if (!document.hidden && app.state) {
     refreshState(true).catch(() => {});
   }
@@ -2055,6 +2115,7 @@ async function start() {
     renderShell();
     renderNav();
     renderPage({ animate: true });
+    if (app.page === "monitor") refreshMonitor();
     if (app.page === "diagnostics") {
       loadDiagnostics();
     }

@@ -301,6 +301,12 @@ function openProfileEditor(profile = {}, options = {}) {
     draft.kind = options.kind;
   }
   const editing = Boolean(profile.id);
+  let testRequest;
+  function cancelTest() {
+    testRequest?.abort();
+    testRequest = null;
+    draft.test = null;
+  }
   draft.useAfterSave = !editing && app.state.status.state !== "on";
 
   const refreshPreview = debounce(async () => {
@@ -345,6 +351,7 @@ function openProfileEditor(profile = {}, options = {}) {
   const dialog = openDialog({
     className: "",
     render: () => renderProfileEditor(draft, editing, errorsToShow()),
+    onClose: cancelTest,
     onMount: (dialogInstance) => {
       const element = dialogInstance.element;
       element.addEventListener("input", (event) => {
@@ -353,12 +360,13 @@ function openProfileEditor(profile = {}, options = {}) {
           return;
         }
         draft[field] = event.target.value;
+        cancelTest();
+        element.querySelector("[data-action=dialog-test]").disabled = false;
         // 只在输入时标记为“已填写”：失去焦点时显示错误会让下面的内容下移，导致点击落空。
         draft.touched[field] = true;
         if (field === "host") {
           absorbPastedAddress(event.target);
         }
-        draft.test = null;
         for (const result of element.querySelectorAll("[data-test-result], [data-check-result]")) {
           result.textContent = "";
         }
@@ -443,6 +451,13 @@ function openProfileEditor(profile = {}, options = {}) {
     },
   });
 
+  dialog.resetConnectionTest = () => {
+    if (draft.test && draft.kind !== "subscription") {
+      cancelTest();
+      dialog.render();
+    }
+  };
+
   // 在“主机”里粘贴完整地址（例如 http://127.0.0.1:7890）时自动拆成主机和端口。
   function absorbPastedAddress(input) {
     const value = input.value.trim();
@@ -489,7 +504,7 @@ function openProfileEditor(profile = {}, options = {}) {
       draft.port = parts.port;
     }
     draft.kind = kind;
-    draft.test = null;
+    cancelTest();
   }
 
   async function testDraft() {
@@ -504,38 +519,41 @@ function openProfileEditor(profile = {}, options = {}) {
       updateFeedback();
       return;
     }
-    draft.test = { running: true };
-    dialog.render();
-    try {
-      draft.test = await api("POST", "/api/test", body);
-    } catch (error) {
-      draft.test = { ok: false, message: error.message };
-    }
-    if (!dialog.closed) {
-      dialog.render();
-    }
+    await requestTest("/api/test", body);
   }
 
-  // checkSubscription 下载订阅检查地址是否可用，显示节点数和流量；还没填名字时用机场给的名字。
   async function checkSubscription() {
     if (validateDraft(draft).subscription) {
       draft.submitted = true;
       updateFeedback();
       return;
     }
+    await requestTest("/api/subscriptions/check", { url: draft.subscription.trim() });
+  }
+
+  async function requestTest(path, body) {
+    cancelTest();
+    testRequest = new AbortController();
+    const { signal } = testRequest;
     draft.test = { running: true };
     dialog.render();
     try {
-      const check = await api("POST", "/api/subscriptions/check", { url: draft.subscription.trim() });
-      draft.test = { ok: true, check };
-      if (!draft.name.trim() && check.name) {
-        draft.name = check.name;
+      const result = await api("POST", path, body, signal);
+      if (signal.aborted) return;
+      if (draft.kind === "subscription") {
+        draft.test = { ok: true, check: result };
+        if (!draft.name.trim() && result.name) draft.name = result.name;
+      } else {
+        draft.test = result;
       }
     } catch (error) {
+      if (signal.aborted) return;
       draft.test = { ok: false, message: error.message };
     }
-    if (!dialog.closed) {
-      dialog.render();
+    testRequest = null;
+    dialog.render();
+    if (draft.kind === "subscription") {
+      dialog.element.querySelector("[data-check-result]")?.scrollIntoView({ block: "nearest" });
     }
   }
 
@@ -559,6 +577,7 @@ function openProfileEditor(profile = {}, options = {}) {
     } else {
       config.profiles.push(profileValue);
     }
+    cancelTest();
     draft.saving = true;
     draft.serverError = "";
     dialog.render();
@@ -664,6 +683,7 @@ function renderProfileEditor(draft, editing, errors) {
   const targets = app.state.targets || [];
   const palette = app.state.palette || [];
   const customColor = !palette.includes(draft.color);
+  const colorNames = { "#16a34a": "绿色", "#2563eb": "蓝色", "#7c3aed": "紫色", "#db2777": "粉色", "#ea580c": "橙色", "#0891b2": "青色" };
   let kindFields;
   switch (draft.kind) {
     case "pac":
@@ -678,7 +698,7 @@ function renderProfileEditor(draft, editing, errors) {
       kindFields = html`
         ${coreNotice()}
         ${field({ label: "订阅地址", name: "subscription", value: draft.subscription, placeholder: "https://…", error: errors.subscription, mono: true, hint: "机场提供的订阅链接，Clash 和 V2Ray 格式都可以；也可以填本机订阅文件的路径，文件改了会自动重新读取。点下面的「检查订阅」可以先看看有多少个节点" })}
-        <div data-check-result>${renderCheckResult(draft.test)}</div>
+        <div data-check-result role="status">${renderCheckResult(draft.test)}</div>
         <div class="field">
           <span class="field-label">分流</span>
           <div class="segmented" role="group" aria-label="分流">
@@ -703,7 +723,7 @@ function renderProfileEditor(draft, editing, errors) {
       <div class="field">
         <span class="field-label">颜色</span>
         <div class="swatches">
-          ${palette.map((color) => html`<button class="swatch" style="background:${color}" data-color="${color}" aria-pressed="${draft.color === color}" aria-label="颜色 ${color}"></button>`)}
+          ${palette.map((color) => html`<button class="swatch" style="background:${color}" data-color="${color}" aria-pressed="${draft.color === color}" aria-label="${colorNames[color] || color}" title="${colorNames[color] || color}"></button>`)}
           <label class="swatch-custom" title="自定义颜色" style="${customColor ? raw(`background:${escapeHtml(draft.color)};border-style:solid;border-color:var(--text)`) : ""}">
             ${customColor ? "" : icon("plus")}
             <input type="color" value="${draft.color}" data-custom-color aria-label="自定义颜色">
@@ -743,8 +763,8 @@ function renderProfileEditor(draft, editing, errors) {
     </div>
     <div class="dialog-footer">
       <div class="left">
-        <button class="button" type="button" data-action="dialog-test" ${draft.test && draft.test.running ? raw("disabled") : ""}>${draft.kind === "subscription" ? html`${icon("refresh")}检查订阅` : html`${icon("gauge")}测试连接`}</button>
-        <span class="test-result" data-test-result>${draft.kind === "subscription" ? "" : renderTestResult(draft.test)}</span>
+        <button class="button" type="button" data-action="dialog-test" ${draft.saving || draft.test?.running ? raw("disabled") : ""}>${draft.kind === "subscription" ? html`${icon("refresh")}检查订阅` : html`${icon("gauge")}测试连接`}</button>
+        <span class="test-result" data-test-result role="status">${draft.kind === "subscription" ? "" : renderTestResult(draft.test)}</span>
       </div>
       <button class="button accent" type="button" data-action="dialog-save" ${draft.saving ? raw("disabled") : ""}>${draft.saving ? html`<span class="spinner"></span>` : ""}${draft.savingText || "保存"}</button>
       <button class="button" type="button" data-action="dialog-cancel">取消</button>
@@ -775,10 +795,12 @@ function existingProfileFor(proxy) {
 }
 
 function openDetectDialog() {
+  const controller = new AbortController();
   const view = { loading: true, proxies: [], error: "" };
   const dialog = openDialog({
     className: "wide",
     render: () => renderDetect(view),
+    onClose: () => controller.abort(),
     onMount: (dialogInstance) => {
       dialogInstance.element.addEventListener("click", (event) => {
         const button = event.target.closest("[data-action]");
@@ -817,7 +839,7 @@ function openDetectDialog() {
     view.error = "";
     dialog.render();
     try {
-      const result = await api("GET", "/api/detect");
+      const result = await api("GET", "/api/detect", undefined, controller.signal);
       view.proxies = result.proxies || [];
     } catch (error) {
       view.error = error.message;
@@ -1239,6 +1261,93 @@ function openRuleDialog(prefill = {}) {
         }
       });
     },
+  });
+}
+
+// 域名映射和默认 DNS 共用服务器输入。由保存接口统一校验，失败时保留输入。
+function openDnsEditor(mode, original = null) {
+  const mapping = mode === "policy";
+  const dns = app.config.dns;
+  const name = mapping ? "域名 DNS 映射" : "DNS 服务器";
+  const serverField = (id, label, values, hint) => html`
+    <div class="field">
+      <label class="field-label" for="${id}">${label}</label>
+      <textarea class="textarea mono" id="${id}" rows="2" spellcheck="false" placeholder="223.5.5.5">${values.join("\n")}</textarea>
+      <div class="field-hint">${hint}</div>
+    </div>`;
+  const dialog = openDialog({
+    render: () => html`
+      <div class="dialog-body">
+        <h2 class="dialog-title">${name}</h2>
+        ${mapping ? html`<div class="field">
+          <label class="field-label" for="dns-domain">域名</label>
+          <input class="input mono" id="dns-domain" value="${original?.domain || ""}" placeholder="example.com" spellcheck="false" autocomplete="off">
+          <div class="field-hint">example.com 只匹配该域名，+.example.com 包含它和所有子域名，*.example.com 只匹配一级子域名。</div>
+        </div>` : ""}
+        ${serverField("dns-servers", mapping ? "DNS 服务器" : "主要 DNS", mapping ? original?.servers || [] : dns.nameservers,
+          "支持 IP、IP:端口、https://（DoH）、tls://（DoT）等。多个地址用逗号、空格或换行分隔。")}
+        ${mapping ? "" : html`
+          ${serverField("dns-fallback", "备用 DNS", dns.fallback, "主要 DNS 解析结果在中国大陆以外时使用，判断归属地需要内核地理数据。留空不用。")}
+          <label class="checkbox"><input type="checkbox" id="dns-via-proxy" ${dns.fallback_via_proxy ? raw("checked") : ""}>备用 DNS 经节点查询</label>
+          ${serverField("dns-bootstrap", "解析 DNS 服务器域名用的 IP", dns.bootstrap, "只填写 IP 地址，可带端口。")}`}
+        <div class="field-error" data-dns-error role="alert"></div>
+      </div>
+      <div class="dialog-footer">
+        ${mapping ? "" : html`<div class="left"><button class="button subtle" data-action="dns-reset">恢复默认</button></div>`}
+        <button class="button accent" data-action="dns-save">保存</button>
+        <button class="button" data-action="dialog-cancel">取消</button>
+      </div>`,
+  });
+  const field = (id) => dialog.element.querySelector(`#dns-${id}`);
+  const servers = (id) => field(id).value.split(/[\s,，]+/).filter(Boolean);
+  const error = dialog.element.querySelector("[data-dns-error]");
+  const save = dialog.element.querySelector("[data-action=dns-save]");
+  dialog.element.addEventListener("input", () => { error.textContent = ""; });
+  dialog.element.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing && event.target.id === "dns-domain") {
+      field("servers").focus();
+    }
+  });
+  dialog.element.addEventListener("click", async (event) => {
+    const button = event.target.closest("[data-action]");
+    if (!button || save.disabled) return;
+    if (button.dataset.action === "dialog-cancel") {
+      dialog.close(false);
+      return;
+    }
+    if (button.dataset.action === "dns-reset") {
+      const defaults = app.state.defaults.dns;
+      field("servers").value = defaults.nameservers.join("\n");
+      field("fallback").value = defaults.fallback.join("\n");
+      field("bootstrap").value = defaults.bootstrap.join("\n");
+      field("via-proxy").checked = defaults.fallback_via_proxy;
+      error.textContent = "";
+      return;
+    }
+    if (button !== save) return;
+    const index = original ? app.config.dns.policies.findIndex((policy) => policy.domain === original.domain) : -1;
+    if (original && index < 0) {
+      error.textContent = "这条映射已经变更，请重新打开。";
+      return;
+    }
+    save.disabled = true;
+    error.textContent = "";
+    const saved = await saveConfig((config) => {
+      if (mapping) {
+        const policy = { domain: field("domain").value.trim(), servers: servers("servers") };
+        if (original) config.dns.policies[index] = policy;
+        else config.dns.policies.push(policy);
+      } else {
+        config.dns.nameservers = servers("servers");
+        config.dns.fallback = servers("fallback");
+        config.dns.bootstrap = servers("bootstrap");
+        config.dns.fallback_via_proxy = field("via-proxy").checked;
+      }
+    }, dns.enabled ? `已保存${name}` : `已保存${name}，打开「自定义内核 DNS」后生效`, {
+      onError: (message) => { error.textContent = message; },
+    });
+    if (saved) dialog.close(true);
+    else save.disabled = false;
   });
 }
 

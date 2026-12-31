@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"embed"
@@ -14,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +39,7 @@ var settingsWindowIcon []byte
 type SettingsBackend interface {
 	State() SettingsState
 	SaveConfig(config *Config) error
+	AppendMacProfiles(profiles []Profile) error
 	TurnOn() error
 	TurnOff() error
 	UseProfile(name string) error
@@ -57,7 +60,7 @@ type SettingsBackend interface {
 	SelectNode(profileId, node string) (CoreNodes, error)
 	TestNodes(profileId string) (CoreNodes, error)
 	UpdateSubscription(profileId string) error
-	CheckSubscription(address string) (SubscriptionCheck, error)
+	CheckSubscription(ctx context.Context, address string) (SubscriptionCheck, error)
 	UpdateRuleSet(address string) error
 	UpdateAllRuleSets() (RuleSetsUpdate, error)
 	SetMode(profileId, mode string) error
@@ -67,6 +70,7 @@ type SettingsBackend interface {
 	ShareActivity() ShareActivity
 	ClearShareHistory()
 	Connections() ConnectionsView
+	Monitor() monitorSample
 	CloseConnection(id string) error
 	ClearConnections()
 	ResetTraffic()
@@ -94,6 +98,9 @@ type SettingsBackend interface {
 }
 
 type SettingsState struct {
+	Architecture string `json:"architecture"`
+	WindowsBuild uint32 `json:"windows_build,omitempty"`
+
 	Version     string           `json:"version"`
 	Platform    string           `json:"platform"`
 	Paths       PathsInfo        `json:"paths"`
@@ -208,10 +215,11 @@ type AutoSwitchStatus struct {
 }
 
 type DefaultsInfo struct {
-	Bypass  string `json:"bypass"`
-	NoProxy string `json:"no_proxy"`
-	Hotkey  string `json:"hotkey"`
-	TestUrl string `json:"test_url"`
+	Dns     DnsConfig `json:"dns"`
+	Bypass  string    `json:"bypass"`
+	NoProxy string    `json:"no_proxy"`
+	Hotkey  string    `json:"hotkey"`
+	TestUrl string    `json:"test_url"`
 }
 
 type TargetInfo struct {
@@ -258,7 +266,7 @@ func targetInfos(gitAvailable bool) []TargetInfo {
 }
 
 func defaultsInfo() DefaultsInfo {
-	return DefaultsInfo{Bypass: defaultBypass, NoProxy: defaultNoProxy, Hotkey: "Ctrl+Alt+P", TestUrl: defaultTestUrl}
+	return DefaultsInfo{Bypass: defaultBypass, NoProxy: defaultNoProxy, Hotkey: "Ctrl+Alt+P", TestUrl: defaultTestUrl, Dns: defaultDnsConfig()}
 }
 
 type SettingsServer struct {
@@ -309,6 +317,9 @@ func (settings *SettingsServer) Start() (string, error) {
 	mux.HandleFunc("PUT /api/config", settings.handleConfig)
 	mux.HandleFunc("POST /api/validate", settings.handleValidate)
 	mux.HandleFunc("POST /api/preview", settings.handlePreview)
+	mux.HandleFunc("POST /api/profiles/mac", settings.handleMacProfiles)
+	mux.HandleFunc("GET /api/profiles/mac", settings.handleMacProfiles)
+	mux.HandleFunc("POST /api/profiles/mac/append", settings.handleAppendMacProfiles)
 	mux.HandleFunc("POST /api/on", settings.handleTurnOn)
 	mux.HandleFunc("POST /api/off", settings.handleTurnOff)
 	mux.HandleFunc("POST /api/use", settings.handleUse)
@@ -340,6 +351,7 @@ func (settings *SettingsServer) Start() (string, error) {
 	mux.HandleFunc("POST /api/share/clear", settings.handleShareClear)
 	mux.HandleFunc("POST /api/share/firewall", settings.handleShareFirewall)
 	mux.HandleFunc("GET /api/connections", settings.handleConnections)
+	mux.HandleFunc("GET /api/monitor", settings.handleMonitor)
 	mux.HandleFunc("POST /api/connections/close", settings.handleCloseConnection)
 	mux.HandleFunc("POST /api/connections/clear", settings.handleClearConnections)
 	mux.HandleFunc("POST /api/traffic/reset", settings.handleResetTraffic)
@@ -390,6 +402,7 @@ func (settings *SettingsServer) ShowPageWith(page, action, argument string) {
 
 func (settings *SettingsServer) state() SettingsState {
 	state := settings.backend.State()
+	state.Architecture = runtime.GOARCH
 	settings.mutex.Lock()
 	state.Navigate = settings.navigate
 	state.Installing = settings.installing
@@ -623,12 +636,12 @@ func (settings *SettingsServer) handleTest(writer http.ResponseWriter, request *
 			return
 		}
 	}
-	writeJson(writer, http.StatusOK, testProfileConnection(server, pac, testUrl, proxyTestTimeout))
+	writeJson(writer, http.StatusOK, testProfileConnection(request.Context(), server, pac, testUrl, proxyTestTimeout))
 }
 
 func (settings *SettingsServer) handleDetect(writer http.ResponseWriter, request *http.Request) {
 	started := time.Now()
-	proxies := detectProxies(settings.backend.Listeners(), detectTimeout)
+	proxies := detectProxies(request.Context(), settings.backend.Listeners(), detectTimeout)
 	slog.InfoContext(request.Context(), "检测本机代理", "found", len(proxies), "elapsed_ms", time.Since(started).Milliseconds())
 	writeJson(writer, http.StatusOK, map[string]any{"proxies": proxies})
 }
@@ -770,7 +783,7 @@ func (settings *SettingsServer) handleCheckSubscription(writer http.ResponseWrit
 	if !decodeJsonBody(writer, request, &body) {
 		return
 	}
-	result, err := settings.backend.CheckSubscription(strings.TrimSpace(body.Url))
+	result, err := settings.backend.CheckSubscription(request.Context(), strings.TrimSpace(body.Url))
 	if err != nil {
 		writeError(writer, http.StatusBadGateway, err.Error())
 		return

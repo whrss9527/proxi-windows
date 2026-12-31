@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"strconv"
 	"strings"
@@ -56,7 +58,7 @@ func TestDetectProxies(t *testing.T) {
 		{Address: "127.0.0.1", Port: 50000, Pid: 103, Process: "svchost.exe"},
 	}
 	started := time.Now()
-	detected := detectProxies(listeners, 1500*time.Millisecond)
+	detected := detectProxies(context.Background(), listeners, 1500*time.Millisecond)
 	if elapsed := time.Since(started); elapsed > 5*time.Second {
 		t.Errorf("检测太慢：%v", elapsed)
 	}
@@ -93,7 +95,7 @@ func TestProxyCandidates(t *testing.T) {
 func TestTestProxyServer(t *testing.T) {
 	httpProxy, socks, testUrl := startTestFakes(t)
 	for _, server := range []string{httpProxy.Address(), "http://" + httpProxy.Address(), "socks5://" + socks.Address(), "http=" + httpProxy.Address() + ";socks=" + socks.Address()} {
-		result := testProxyServer(server, testUrl, 3*time.Second)
+		result := testProxyServer(context.Background(), server, testUrl, 3*time.Second)
 		if !result.Ok || result.Status != http.StatusNoContent {
 			t.Errorf("经 %s 测速应成功：%+v", server, result)
 		}
@@ -101,7 +103,7 @@ func TestTestProxyServer(t *testing.T) {
 	closed, _ := net.Listen("tcp", "127.0.0.1:0")
 	closedAddress := closed.Addr().String()
 	closed.Close()
-	result := testProxyServer(closedAddress, testUrl, time.Second)
+	result := testProxyServer(context.Background(), closedAddress, testUrl, time.Second)
 	if result.Ok || !strings.Contains(result.Message, "连不上代理") {
 		t.Errorf("端口没有监听时应报连不上：%+v", result)
 	}
@@ -133,20 +135,20 @@ func TestTestPac(t *testing.T) {
 		}))
 	}()
 	base := "http://" + server.Addr().String()
-	if script, result := downloadPacScript(base+"/proxy.pac", time.Second); !result.Ok || !strings.Contains(script, "FindProxyForURL") {
+	if script, result := downloadPacScript(context.Background(), base+"/proxy.pac", time.Second); !result.Ok || !strings.Contains(script, "FindProxyForURL") {
 		t.Errorf("PAC 应可下载：%+v", result)
 	}
-	if _, result := downloadPacScript(base+"/page", time.Second); result.Ok || !strings.Contains(result.Message, "FindProxyForURL") {
+	if _, result := downloadPacScript(context.Background(), base+"/page", time.Second); result.Ok || !strings.Contains(result.Message, "FindProxyForURL") {
 		t.Errorf("不是 PAC 的内容应提示：%+v", result)
 	}
-	if _, result := downloadPacScript(base+"/missing", time.Second); result.Ok || result.Status != http.StatusNotFound {
+	if _, result := downloadPacScript(context.Background(), base+"/missing", time.Second); result.Ok || result.Status != http.StatusNotFound {
 		t.Errorf("404 应提示：%+v", result)
 	}
-	if result := testPacProfile(base+"/missing", testUrl, time.Second); result.Ok {
+	if result := testPacProfile(context.Background(), base+"/missing", testUrl, time.Second); result.Ok {
 		t.Errorf("PAC 下载失败时测速应失败：%+v", result)
 	}
 
-	result := testPacProfile(base+"/proxy.pac", testUrl, 3*time.Second)
+	result := testPacProfile(context.Background(), base+"/proxy.pac", testUrl, 3*time.Second)
 	if runtime.GOOS != "windows" {
 		// 其他平台不执行 PAC 脚本，只检查能否下载，也不显示延迟。
 		if !result.Ok || result.Route != "" || result.Millis != 0 {
@@ -166,10 +168,10 @@ func TestTestPac(t *testing.T) {
 	if route, err := pacProxyForUrl(base+"/direct.pac", remoteUrl, 3*time.Second); err != nil || route != "" {
 		t.Errorf("PAC 选择直连时应返回空：%q，%v", route, err)
 	}
-	if broken := testPacProfile(base+"/broken.pac", remoteUrl, 3*time.Second); broken.Ok || !strings.Contains(broken.Message, "执行失败") {
+	if broken := testPacProfile(context.Background(), base+"/broken.pac", remoteUrl, 3*time.Second); broken.Ok || !strings.Contains(broken.Message, "执行失败") {
 		t.Errorf("脚本出错时应提示：%+v", broken)
 	}
-	if socks := testPacProfile(base+"/socks.pac", testUrl, 3*time.Second); !socks.Ok || socks.Route != "" || socks.Millis != 0 || !strings.Contains(socks.Message, "SOCKS") {
+	if socks := testPacProfile(context.Background(), base+"/socks.pac", testUrl, 3*time.Second); !socks.Ok || socks.Route != "" || socks.Millis != 0 || !strings.Contains(socks.Message, "SOCKS") {
 		t.Errorf("用 SOCKS 的 PAC 不应当成直连测速：%+v", socks)
 	}
 }
@@ -184,5 +186,49 @@ func TestFriendlyNetError(t *testing.T) {
 	}
 	if message := friendlyNetError(err); !strings.Contains(message, "连接被拒绝") {
 		t.Errorf("连接被拒绝的提示不对：%s", message)
+	}
+}
+
+func TestMeasureRequestStopsAtHeaders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}))
+	defer server.Close()
+	start := time.Now()
+	result := measureRequest(context.Background(), nil, server.URL, 4*time.Second)
+	if !result.Ok || result.Status != http.StatusOK || time.Since(start) > 2*time.Second {
+		t.Fatalf("收到响应头后不应继续等正文：%+v", result)
+	}
+}
+
+func TestCancelLocalDetection(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		detectProxies(ctx, []Listener{{Address: "127.0.0.1", Port: l.Addr().(*net.TCPAddr).Port}}, 6*time.Second)
+		close(done)
+	}()
+	_ = l.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second))
+	conn, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("关闭检测窗口后仍在等待")
 	}
 }

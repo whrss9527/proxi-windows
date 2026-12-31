@@ -170,8 +170,8 @@ class ApiError extends Error {
 
 let connectionLost = null;
 
-async function api(method, path, body) {
-  const options = { method, headers: { "X-Token": pageToken } };
+async function api(method, path, body, signal) {
+  const options = { method, signal, headers: { "X-Token": pageToken } };
   if (body !== undefined) {
     options.headers["Content-Type"] = "application/json";
     options.body = typeof body === "string" ? body : JSON.stringify(body);
@@ -180,6 +180,7 @@ async function api(method, path, body) {
   try {
     response = await fetch(path, options);
   } catch (error) {
+    if (signal?.aborted) throw error;
     if (connectionLost) {
       connectionLost("exited");
     }

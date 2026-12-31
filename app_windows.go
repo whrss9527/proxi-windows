@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -32,6 +33,7 @@ const (
 	menuExit
 	menuFloating
 	menuFloatingReset
+	menuMonitor
 	menuTerminalBase = 50
 	menuProfileBase  = 100
 	// 订阅子菜单里的各项（节点、测速、更新订阅）从这里开始编号，含义记在 App.menuChoices。
@@ -571,6 +573,7 @@ func (app *App) menuItems() []MenuItem {
 		items = append(items, MenuItem{Id: menuTest, Text: "测试代理连接"})
 	}
 	items = append(items, MenuItem{Id: menuDiagnose, Text: "网址诊断…"})
+	items = append(items, MenuItem{Id: menuMonitor, Text: "网络监控…"})
 	if status.State == statusOn && status.Profile.Server != "" {
 		var commands []MenuItem
 		for index, command := range terminalCommands(serverToUrl(status.Profile.Server), status.Profile.NoProxy) {
@@ -860,6 +863,8 @@ func (app *App) handleMenu(command uint32) {
 		app.setTunFromUi(!config.Tun.Enabled)
 	case command == menuShareCopy:
 		app.copyShareAddress()
+	case command == menuMonitor:
+		app.openSettingsAt("monitor", "")
 	case command == menuDiagnose:
 		app.openSettingsAt("diagnose", "")
 	case command == menuUpdate:
@@ -915,7 +920,7 @@ func (app *App) testActiveProxy() {
 	profile := *status.Profile
 	testUrl := config.TestUrl
 	go func() {
-		result := testProfileConnection(profile.Server, profile.Pac, testUrl, proxyTestTimeout)
+		result := testProfileConnection(context.Background(), profile.Server, profile.Pac, testUrl, proxyTestTimeout)
 		// 没有测出延迟时（例如只能检查 PAC 脚本能否读取）不说“连接正常”。
 		title := profile.Name + "：可以使用"
 		if result.Millis > 0 {
@@ -1205,6 +1210,7 @@ func (app *App) State() SettingsState {
 func (app *App) settingsState() SettingsState {
 	state := app.engine.settingsState()
 	state.Platform = "windows"
+	state.WindowsBuild = windowsBuild()
 	state.Autostart = isAutostartEnabled()
 	state.Hotkeys = app.hotkeys
 	state.Accent = systemAccentColor()
@@ -1220,6 +1226,14 @@ func (app *App) settingsState() SettingsState {
 func (app *App) SaveConfig(config *Config) error {
 	return app.onUi(func() error {
 		err := app.engine.SaveConfig(config)
+		app.applyUiConfig()
+		return err
+	})
+}
+
+func (app *App) AppendMacProfiles(profiles []Profile) error {
+	return app.onUi(func() error {
+		err := app.engine.appendMacProfiles(profiles)
 		app.applyUiConfig()
 		return err
 	})

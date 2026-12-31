@@ -6,6 +6,7 @@ const pages = [
   { id: "proxies", label: "代理", icon: "globe" },
   { id: "rules", label: "分流规则", icon: "signpost" },
   { id: "connections", label: "连接", icon: "traffic" },
+  { id: "monitor", label: "网络监控", icon: "gauge" },
   { id: "share", label: "局域网共享", icon: "router" },
   { id: "diagnose", label: "网址诊断", icon: "stethoscope" },
   { id: "network", label: "自动切换", icon: "wifi" },
@@ -504,6 +505,40 @@ function customRulesView() {
     </div>`;
 }
 
+// DNS 只影响内核在本机执行的解析。关闭时仍可整理映射，TUN 使用原有的默认设置。
+function dnsSettingsView() {
+  const dns = app.config.dns;
+  const description = dns.enabled
+    ? "只影响内核在本机执行的解析。远端节点或浏览器自己解析的域名不受影响。"
+    : "打开后才使用下面的服务器和映射。关闭时沿用系统 DNS，TUN 模式下沿用内核默认 DNS。";
+  return html`
+    <div class="section-title">DNS</div>
+    <div class="card card-group">
+      ${settingCard({
+        iconName: "globe", title: "自定义内核 DNS", description,
+        control: switchButton({ setting: "dns.enabled", checked: dns.enabled, label: "自定义内核 DNS" }),
+      })}
+      ${settingCard({
+        iconName: "sliders", title: "DNS 服务器",
+        description: html`<span style="overflow-wrap:anywhere">${dns.nameservers.join("，")}</span>`,
+        control: html`<button class="button" data-action="dns-servers">设置…</button>`,
+      })}
+    </div>
+    <div class="section-title">域名 DNS 映射
+      <div class="actions"><button class="button" data-action="dns-add">${icon("plus")}添加映射</button></div>
+    </div>
+    <div class="card card-group">
+      ${dns.policies.length ? dns.policies.map((policy, index) => settingCard({
+        iconName: "branch",
+        title: html`<span class="mono" style="overflow-wrap:anywhere">${policy.domain}</span>`,
+        description: html`<span style="overflow-wrap:anywhere">→ ${policy.servers.join("，")}</span>`,
+        control: html`
+          <button class="button" data-action="dns-edit" data-index="${index}" aria-label="编辑「${policy.domain}」的 DNS 映射">编辑</button>
+          <button class="button subtle icon-only" data-action="dns-delete" data-index="${index}" title="删除映射" aria-label="删除「${policy.domain}」的 DNS 映射">${icon("trash")}</button>`,
+      })) : html`<div class="custom-rules-empty muted" style="padding:14px 18px">例如 example.com → 223.5.5.5。没有映射的域名继续用上面的 DNS 服务器。</div>`}
+    </div>`;
+}
+
 // ---------- 分流规则 ----------
 
 // ruleListExtensions 与程序里的一致：这些扩展名的是纯规则列表，交给内核加载；其余的当完整配置转换后并入。
@@ -691,7 +726,8 @@ function rulesPage() {
       <p class="caption faint" style="margin:6px 0 0">纯规则列表由内核直接加载；小火箭、Surge 的完整配置转换后并入，默认按文件里写的策略走，也可以改成统一的去向。规则集每天自动更新，GitHub 上的规则直连下载不了时会经节点或 jsDelivr 镜像下载；还没下载好的先跳过，下好了自动生效。</p>
     </div>
     ${customRulesView()}
-    ${finalView()}`;
+    ${finalView()}
+    ${dnsSettingsView()}`;
 }
 
 // ---------- 策略组 ----------
@@ -820,7 +856,7 @@ function proxiesPage() {
     }
   }
   return html`
-    ${pageHeader("代理")}
+    ${pageHeader("代理", html`<button class="button subtle" style="margin-left:auto" data-action="mac-profiles">${icon("swap")}与 Mac 互传</button>`)}
     ${warnings}
     ${profiles.length === 0 && app.state.status.state === "off" ? "" : heroView()}
     ${shareBanner()}
@@ -1916,15 +1952,24 @@ function diagnosticsPage() {
   });
   return html`
     ${pageHeader("诊断")}
+    <div class="card report-actions">
+      <div>
+        <strong>反馈问题</strong>
+        <p class="caption muted">复制版本、系统、代理状态、配置类型、生效范围和最近的日志事件。已隐去名称、地址和详细参数。</p>
+      </div>
+      <div class="chips">
+        <button class="button accent" data-action="copy-diagnostics" ${diagnostics ? "" : raw("disabled")}>${icon("copy")}复制诊断信息</button>
+        <button class="button" data-action="open-url" data-url="${feedbackURL()}">${icon("external")}反馈问题</button>
+      </div>
+    </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:4px">
       <button class="button" data-action="refresh-diagnostics">${icon("refresh")}刷新</button>
-      <button class="button" data-action="copy-diagnostics" ${diagnostics ? "" : raw("disabled")}>${icon("copy")}复制诊断信息</button>
       <button class="button" data-action="open-proxy-settings">${icon("external")}打开 Windows 代理设置</button>
       <button class="button danger" data-action="clear-all">${icon("trash")}清除所有代理设置</button>
     </div>
     ${diagnostics && diagnostics.last_crash ? html`
       <div class="section-title">${icon("warning")}最近一次意外退出<span class="caption faint">${diagnostics.last_crash_time}</span></div>
-      <div class="infobar warning" style="margin-bottom:8px">${icon("warning")}<div class="infobar-body">Proxi 在 ${diagnostics.last_crash_time} 出错退出过。反馈问题时请附上「复制诊断信息」的内容，里面包含下面的记录。</div></div>
+      <div class="infobar warning" style="margin-bottom:8px">${icon("warning")}<div class="infobar-body">Proxi 在 ${diagnostics.last_crash_time} 出错退出过。复制的诊断信息只会注明曾意外退出，以下原始记录仅供本机查看。</div></div>
       <div class="card"><pre class="log crash">${diagnostics.last_crash}</pre></div>` : ""}
     <div class="section-title">${icon("monitor")}Windows 系统代理</div>
     ${systemCard}
@@ -2067,7 +2112,7 @@ function aboutPage() {
     <div class="section-title">链接</div>
     <div class="card card-group">
       ${settingCard({ iconName: "link", title: "项目主页", description: "源代码、使用说明", control: html`<button class="button" data-action="open-url" data-url="${repository}">${icon("external")}打开</button>` })}
-      ${settingCard({ iconName: "bell", title: "问题反馈", description: "遇到问题时附上「诊断」页复制的信息会更快解决", control: html`<button class="button" data-action="open-url" data-url="${repository}/issues">${icon("external")}打开</button>` })}
+      ${settingCard({ iconName: "bell", title: "问题反馈", description: "遇到问题时附上「诊断」页复制的信息会更快解决", control: html`<button class="button" data-action="open-url" data-url="${feedbackURL()}">${icon("external")}打开</button>` })}
       ${settingCard({ iconName: "layers", title: "版本历史", control: html`<button class="button" data-action="open-url" data-url="${repository}/releases">${icon("external")}打开</button>` })}
     </div>
     <div class="section-title">命令行</div>
@@ -2092,6 +2137,7 @@ const pageRenderers = {
   proxies: proxiesPage,
   rules: rulesPage,
   connections: connectionsPage,
+  monitor: monitorPage,
   share: sharePage,
   diagnose: diagnosePage,
   network: networkPage,

@@ -127,6 +127,10 @@ func (backend *devBackend) SaveConfig(config *Config) error {
 	return backend.locked(func() error { return backend.engine.SaveConfig(config) })
 }
 
+func (backend *devBackend) AppendMacProfiles(profiles []Profile) error {
+	return backend.locked(func() error { return backend.engine.appendMacProfiles(profiles) })
+}
+
 func (backend *devBackend) TurnOn() error {
 	return backend.locked(backend.engine.TurnOn)
 }
