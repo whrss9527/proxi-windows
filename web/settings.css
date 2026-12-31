@@ -3124,23 +3124,68 @@ body:has(.overlay) .toasts {
 
 /* 网络监控 */
 .monitor-metrics, .monitor-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
-.monitor-metrics { padding: 16px 20px; gap: 14px 36px; }
-.monitor-metrics > div { min-width: 120px; }
+.monitor-metrics { padding: 14px 18px; gap: 10px 22px; }
+.monitor-metrics > div { min-width: 122px; }
 .monitor-metrics .caption { display: flex; align-items: center; gap: 4px; }
 .monitor-metrics .icon { color: var(--accent-text); }
 .monitor-metrics > div + div .icon { color: var(--success); }
-.monitor-metrics > span { margin-left: auto; }
-.monitor-metrics strong { display: block; font-size: 22px; font-weight: 550; margin-top: 4px; }
-.monitor-tools { margin-bottom: 12px; }
-.monitor-tools .input { flex: 1 1 160px; min-width: 0; }
+.monitor-metrics strong { display: block; font-size: 22px; font-weight: 550; margin-top: 3px; }
+.monitor-metrics .monitor-state { margin-left: auto; min-width: 0; flex-direction: column; align-items: flex-end; }
+#monitor-status::before { content: ""; display: inline-block; vertical-align: 1px; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: currentColor; }
+#monitor-status.monitor-live::before { background: var(--success); }
+.monitor-heading { margin-top: 16px; flex-wrap: wrap; }
+#monitor-count { margin-left: auto; }
+.monitor-tools { margin-bottom: 10px; }
 .monitor-tools label { display: flex; align-items: center; gap: 6px; }
+.monitor-tools .monitor-search { position: relative; flex: 1 1 140px; min-width: 0; }
+.monitor-search .icon { position: absolute; left: 9px; color: var(--text-2); pointer-events: none; }
+.monitor-search .input { width: 100%; min-width: 0; padding-left: 32px; }
 .monitor-tools input[type="checkbox"] { accent-color: var(--accent); }
 .monitor-table { overflow-x: auto; }
-.monitor-table table { width: 100%; border-collapse: collapse; text-align: right; white-space: nowrap; }
-.monitor-table th, .monitor-table td { padding: 12px 14px; }
-.monitor-table th { font-weight: 500; color: var(--text-2); }
+.monitor-table table { width: 100%; min-width: 388px; border-collapse: collapse; text-align: right; white-space: nowrap; }
+.monitor-table th, .monitor-table td { padding: 8px 12px; }
+.monitor-table th { font-weight: 500; color: var(--text-2); padding-block: 0; }
+.monitor-table th button { font: inherit; color: inherit; cursor: pointer; padding: 8px 2px; border: 0; background: none; }
+.monitor-table th button:focus-visible { outline-offset: -2px; }
+.monitor-table th:not([aria-sort="none"]), .monitor-table th button:hover { color: var(--accent-text); }
+.monitor-table th[aria-sort="ascending"] button::after { content: " ↑"; }
+.monitor-table th[aria-sort="descending"] button::after { content: " ↓"; }
 .monitor-table td { border-top: 1px solid var(--divider); }
+.monitor-table tr:has(td):hover { background: var(--subtle-hover); }
 .monitor-table :is(td,th):first-child { text-align: left; }
 .monitor-table td:first-child { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 .monitor-table td .icon { vertical-align: middle; margin-right: 8px; color: var(--accent-text); }
-.monitor-table td[colspan] { text-align: center; white-space: normal; padding: 40px 16px; }
+#monitor-empty { text-align: center; padding: 28px 16px; border-top: 1px solid var(--divider); margin: 0; }
+#monitor-more { margin: 10px auto; }
+#monitor-more:not([hidden]) { display: flex; }
+#monitor-more[hidden] { display: none; }
+@media (max-width: 800px) {
+  .monitor-table th, .monitor-table td { padding-inline: 6px; }
+  .monitor-table td:first-child { max-width: 130px; }
+  .monitor-tools { gap: 8px; }
+  .monitor-metrics { gap: 8px 14px; }
+  .monitor-metrics strong { font-size: 19px; }
+}
+
+/* 互传的大列表在预览区独立滚动，筛选栏与提交按钮保留在视野内。 */
+.transfer-dialog .dialog-body { overflow-wrap: anywhere; }
+.transfer-dialog .input { width: 100%; }
+.transfer-tools, .transfer-pages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 0;
+}
+.transfer-tools .caption { margin-right: auto; }
+.transfer-tools .button, .transfer-pages .button { padding: 4px 10px; min-height: 28px; font-size: 12px; }
+.transfer-tools .button[hidden] { display: none; }
+.transfer-pages { justify-content: center; gap: 12px; }
+[data-mac-rows] { max-height: min(30vh, 300px); overflow: auto; padding: 2px; }
+.transfer-row { border: 1px solid transparent; }
+.transfer-row:has(input:checked) { background: color-mix(in srgb, var(--accent) 8%, transparent); }
+.transfer-row:focus-within { border-color: var(--accent); }
+.transfer-row + .transfer-row { margin-top: 2px; }
+.transfer-dialog .section-title { margin: 14px 0 4px; }
+.transfer-dialog .preview { max-height: 150px; overflow: auto; }
+.transfer-row input { transition: none; }

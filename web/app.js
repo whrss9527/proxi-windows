@@ -432,6 +432,8 @@ function renderPage({ fromPoll = false, animate = false } = {}) {
   if (!main || !page) {
     return;
   }
+  // 监控数据独立刷新，其他设置或托盘状态变化时保留搜索、排序和键盘焦点。
+  if (!animate && app.page === "monitor" && page.querySelector("[data-monitor-table]")) return;
   if (animate) {
     const fresh = document.createElement("div");
     fresh.className = "page";
@@ -451,6 +453,7 @@ function renderPage({ fromPoll = false, animate = false } = {}) {
   // 正在输入的文字不能因为重绘丢掉（例如刚保存的另一项返回了最新状态）。
   const typing = (focusId || focusKey) && active.tagName === "INPUT" ? { value: active.value, start: active.selectionStart, end: active.selectionEnd } : null;
   setHtml(page, pageRenderers[app.page]());
+  if (app.page === "monitor") renderMonitorData();
   if (focusId || focusKey || focusSetting) {
     const target = focusId ? document.getElementById(focusId) : focusKey ? page.querySelector(`[data-focus="${CSS.escape(focusKey)}"]`) : page.querySelector(`[data-setting="${CSS.escape(focusSetting)}"]`);
     if (target) {
@@ -1599,12 +1602,7 @@ const actions = {
   },
   detect: () => openDetectDialog(),
   "mac-profiles": () => openMacProfiles(),
-  "monitor-pause": () => {
-    monitor.paused = !monitor.paused;
-    if (monitor.paused) stopMonitor();
-    else refreshMonitor();
-    renderPage();
-  },
+  "monitor-pause": toggleMonitorPause,
   edit: (element) => {
     const profile = profileById(element.dataset.id);
     if (profile) {
